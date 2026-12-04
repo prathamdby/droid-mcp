@@ -125,6 +125,7 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
     ctx,
     {
       id: "rest_edit_ci_workflow",
+      confirmation: { kind: "shared_impact" },
       description:
         "Create, update, or delete a repository's CI workflow by opening a pull request " +
         "upstream. Destructive; confirm before calling. The optional `body` object is sent as " +

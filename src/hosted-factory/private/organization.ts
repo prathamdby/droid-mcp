@@ -108,6 +108,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
 
   const inviteOrganizationUser: Definition<InviteUserInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_invite_organization_user",
+    confirmation: { kind: "shared_impact" },
     description:
       "Invite `email` to the organization, optionally with a `role` (user by default). " +
       "Sends an invitation email. Destructive; confirm before calling.",
@@ -147,6 +148,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
 
   const removeOrganizationUser: Definition<RemoveUserInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_remove_organization_user",
+    confirmation: { kind: "destructive" },
     description:
       "Remove the member `email` from the organization; it is sent as the `email` query " +
       "parameter. Returns { ok: true }. Destructive; confirm before calling.",
@@ -199,6 +201,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   const setOrganizationGlobalLimit: Definition<SetGlobalLimitInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_set_organization_global_limit",
+      confirmation: { kind: "spending" },
       description:
         "Set the global per-user credits limit, which applies to every member without a group " +
         "or individual limit; `limit: null` removes it.",
@@ -250,6 +253,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   const setOrganizationGroupLimits: Definition<SetGroupLimitsInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_set_organization_group_limits",
+      confirmation: { kind: "spending" },
       description:
         "Set the per-member credits limit of each listed directory group; it applies to every " +
         "member of the group without an individual limit, and `limit: null` unmaps the group. " +
@@ -310,6 +314,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
     ctx,
     {
       id: "rest_set_organization_user_limits",
+      confirmation: { kind: "spending" },
       description:
         "Set an individual credits limit for each listed member, overriding group and global " +
         "limits; `limit: null` removes the override. Returns the updated entries and per-user " +
@@ -371,6 +376,7 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   const updateOrganizationComputerSecrets: Definition<UpdateSecretsInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_update_organization_computer_secrets",
+      confirmation: { kind: "shared_impact" },
       description:
         "Create or replace the secrets in `upsert` and delete the keys in `delete` (both " +
         "required, either may be empty); `createOnly: true` refuses to replace. Every " +

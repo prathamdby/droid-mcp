@@ -55,8 +55,10 @@ Context writes, read [delegation](references/delegation.md) before acting.
   Optionally stream intermediate events to observe critical tasks, or when
   progress, debugging, or interaction matters.
 - Omit unused optional inputs. Send \`null\` only where the schema permits it.
-- Confirm destructive operations unless the user already authorized them.
-  Dispatch does not bypass policy or obtain consent for you.
+- For operations whose schema includes \`confirmToken\`, first call without it to
+  receive a preview. Show the preview to the user and obtain explicit approval.
+  Then repeat the exact arguments with the token before it expires. Tokens are
+  caller-bound and single-use. Never pipe a preview token through batch \`$from\`.
 
 ## Local turn
 
@@ -417,9 +419,10 @@ Reuse these schemas. The catalogs inside a session (\`session_list_tools\`) or
 configured MCP servers (\`daemon_list_mcp_tools\`) are different catalogs.
 
 \`readOnly\` and \`destructive\` hints describe the operation, not user consent.
-Confirm destructive work unless already authorized; the server does not ask
-on the client's behalf. \`tool_call\` and \`batch\` have broad dispatch hints:
-inspect the underlying operation's policy.
+When the schema includes \`confirmToken\`, omit it for a zero-effect preview,
+then re-run with it only after explicit user approval. \`tool_call\` and \`batch\`
+have broad dispatch hints: inspect the underlying operation's policy. Batch
+rejects \`$from\` references that would supply a confirmation token.
 
 ## Bounded results and batch
 

@@ -343,6 +343,43 @@ describe("entries assembly", () => {
 
     // The catalog is broad: well over a hundred reviewed served methods.
     expect(ids.length).toBeGreaterThan(120)
+
+    const requiredConfirmation = [
+      "daemon_archive_session",
+      "daemon_kill_worker_session",
+      "daemon_delete_automation",
+      "daemon_delete_cron",
+      "daemon_cleanup_worktree",
+      "daemon_sf_delete_workstream",
+      "daemon_remove_mcp_server",
+      "droid_remove_mcp_server",
+      "daemon_uninstall_plugin",
+      "daemon_git_push",
+      "daemon_create_pr",
+      "daemon_clear_mcp_auth",
+      "droid_clear_mcp_auth",
+      "daemon_update_session_defaults",
+      "daemon_execute_rewind",
+      "droid_execute_rewind",
+      "daemon_run_automation",
+      "daemon_dispatch_automation_run",
+      "daemon_add_mcp_server",
+      "droid_add_mcp_server",
+      "daemon_toggle_mcp_server",
+      "droid_toggle_mcp_server",
+      "daemon_toggle_mcp_tool",
+      "droid_toggle_mcp_tool",
+    ]
+
+    const object = Schema.Record(Schema.String, Schema.Json)
+
+    for (const id of requiredConfirmation) {
+      const properties = listed.find((entry) => entry.id === id)?.inputSchema["properties"]
+
+      expect(Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken"), id).toBe(
+        true,
+      )
+    }
   })
 
   it("assembles into a catalog with zero duplicate identities", async () => {
@@ -402,8 +439,26 @@ describe("entries assembly", () => {
       cases.map(([name]) => `daemon_sf_${name}`).sort(),
     )
 
+    const gated = new Set([
+      "create_workstream",
+      "delete_workstream",
+      "publish_workstream_content",
+      "update_workstream",
+    ])
+
     for (const [name, params] of cases) {
-      const exit = await invoke(harness, `daemon_sf_${name}`, params)
+      const id = `daemon_sf_${name}`
+      let exit = await invoke(harness, id, params)
+
+      if (gated.has(name)) {
+        const preview = Schema.decodeUnknownSync(
+          Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+        )(jsonOf(exit))
+
+        const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(params)
+
+        exit = await invoke(harness, id, { ...args, confirmToken: preview.confirmToken })
+      }
 
       expect(expectFailure(exit)).toBeInstanceOf(PeerFailure)
     }

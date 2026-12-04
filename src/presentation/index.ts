@@ -43,9 +43,11 @@ import * as Schema from "effect/Schema"
 import { Artifacts, Delivery, parseArtifactRef } from "../artifacts/index.ts"
 import type { ArtifactRef } from "../artifacts/index.ts"
 import {
+  CONFIRMATION_FIELD,
   Capabilities,
   OPERATION_FAMILIES,
   argumentJsonSchema,
+  isArgumentObject,
   strictArgumentOptions,
 } from "../capabilities/index.ts"
 import type {
@@ -693,6 +695,10 @@ const translateFailure = (failure: {
       code: "unknown_operation",
       message: failure.message ?? "no operation with that name is visible",
     })),
+    Match.when("ConfirmationInvalid", () => ({
+      code: "confirmation_invalid",
+      message: failure.message ?? "confirmation token is invalid; request a fresh preview",
+    })),
     Match.when("GuidanceRequired", () => ({
       code: "guidance_required",
       message: failure.message ?? "the guide must be delivered before this operation",
@@ -1247,6 +1253,20 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             )
           }
 
+          for (const step of request.steps) {
+            if (step.arguments === undefined || !isArgumentObject(step.arguments)) continue
+
+            const token = step.arguments[CONFIRMATION_FIELD]
+
+            if (token !== undefined && containsReference(token)) {
+              return yield* new InvalidBatch({
+                code: "invalid_reference",
+                message:
+                  "batch cannot supply confirmToken from a step result; use a literal token after approval",
+              })
+            }
+          }
+
           const stopOnError = request.stopOnError ?? true
           const body = readView(view)
 
@@ -1291,11 +1311,20 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             }
 
             const report = yield* Effect.gen(function* () {
-              const args = yield* resolveArgs(
-                who,
-                step.arguments === undefined ? {} : step.arguments,
-                results,
-              )
+              const input = step.arguments === undefined ? {} : step.arguments
+              const args = yield* resolveArgs(who, input, results)
+
+              if (
+                isArgumentObject(args) &&
+                Object.hasOwn(args, CONFIRMATION_FIELD) &&
+                !(isArgumentObject(input) && Object.hasOwn(input, CONFIRMATION_FIELD))
+              ) {
+                return yield* Effect.fail({
+                  code: "invalid_reference",
+                  message:
+                    "batch cannot supply confirmToken from a step result; use a literal token after approval",
+                })
+              }
 
               const outcome = yield* runOperation(view, who, step.name, args)
 

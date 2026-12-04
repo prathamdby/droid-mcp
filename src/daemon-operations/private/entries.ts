@@ -13,6 +13,7 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
 import type { AutonomyLevel } from "../../authority/index.ts"
+import type { ConfirmationPolicy } from "../../capabilities/index.ts"
 
 const AutonomyLevelSchema = Schema.Literals(["off", "low", "medium", "high"])
 
@@ -39,6 +40,7 @@ export const decodeJsonRecord = (
 export interface MethodSemantics {
   readonly effect: "read" | "configure" | "session_load" | "queued_work"
   readonly destructive: boolean
+  readonly confirmation?: ConfirmationPolicy<never>["kind"]
   readonly initialize: boolean
   readonly sensitive: boolean
   readonly description: string
@@ -90,75 +92,46 @@ export const SESSION_LOAD_METHODS: ReadonlySet<string> = new Set([
 /** Non-destructive configure effects: writes against the peer or a session. */
 const CONFIGURE_METHODS: ReadonlySet<string> = new Set([
   "daemon.update_session_settings",
-  "daemon.update_session_defaults",
   "droid.update_session_settings",
   "daemon.acknowledge_mission_readiness_warning",
-  "daemon.add_marketplace",
   "daemon.add_mcp_server",
   "daemon.authenticate_mcp_server",
   "daemon.cancel_mcp_auth",
   "daemon.change_working_directory",
   "daemon.checkout_git_branch",
-  "daemon.clear_mcp_auth",
   "daemon.close_session",
   "daemon.close_terminal",
   "daemon.compact_session",
-  "daemon.create_automation",
-  "daemon.create_cron",
-  "daemon.create_pr",
   "daemon.create_terminal",
-  "daemon.dispatch_automation_run",
-  "daemon.fork_automation",
   "daemon.fork_session",
   "daemon.generate_semantic_diff",
   "daemon.git_commit",
-  "daemon.hold_session_crons",
   "daemon.initialize_session",
-  "daemon.install_plugin",
   "daemon.interrupt_session",
-  "daemon.pause_automation",
   "daemon.rename_automation",
   "daemon.rename_session",
   "daemon.resize_terminal",
   "daemon.resolve_user_preferences",
-  "daemon.resume_automation",
-  "daemon.resume_session_crons",
-  "daemon.run_automation",
   "daemon.save_semantic_diff_cache",
   "daemon.save_worktree_setup_profile",
-  "daemon.set_plugin_enabled",
   "daemon.set_skill_disabled",
-  "daemon.sf.create_workstream",
   "daemon.sf.hydrate_workstream_content",
   "daemon.sf.mark_events_read",
   "daemon.sf.mark_events_unread",
-  "daemon.sf.publish_workstream_content",
   "daemon.sf.resolve_activity_review",
-  "daemon.sf.update_workstream",
   "daemon.start_pull_request_layer_manifest_generation",
   "daemon.submit_bug_report",
   "daemon.submit_mcp_auth_code",
   "daemon.submit_mcp_auth_error",
   "daemon.toggle_mcp_server",
   "daemon.toggle_mcp_tool",
-  "daemon.trust_folder",
   "daemon.unarchive_session",
-  "daemon.update_automation",
-  "daemon.update_automation_model",
-  "daemon.update_automation_privacy",
-  "daemon.update_automation_prompt",
-  "daemon.update_automation_schedule",
-  "daemon.update_cron",
-  "daemon.update_marketplace",
-  "daemon.update_plugin",
-  "daemon.upsert_custom_model",
   "daemon.warmup_cache",
   "droid.add_mcp_server",
   "droid.append_messages",
   "droid.authenticate_mcp_server",
   "droid.cancel_mcp_auth",
   "droid.change_working_directory",
-  "droid.clear_mcp_auth",
   "droid.compact_session",
   "droid.fork_session",
   "droid.refresh_connector_tool_catalog",
@@ -170,29 +143,64 @@ const CONFIGURE_METHODS: ReadonlySet<string> = new Set([
   "droid.toggle_mcp_tool",
 ])
 
-/** Destructive configure effects: writes with a destructive tool annotation. */
-const DESTRUCTIVE_CONFIGURE_METHODS: ReadonlySet<string> = new Set([
-  "daemon.apply_automation_config",
-  "daemon.apply_user_preferences",
-  "daemon.archive_session",
-  "daemon.cleanup_worktree",
-  "daemon.delete_automation",
-  "daemon.delete_cron",
-  "daemon.delete_custom_model",
-  "daemon.delete_worktree_setup_profile",
-  "daemon.execute_rewind",
-  "daemon.git_push",
-  "daemon.kill_worker_session",
-  "daemon.remove_marketplace",
-  "daemon.remove_mcp_server",
-  "daemon.sf.delete_workstream",
-  "daemon.uninstall_plugin",
-  "daemon.update_mcp_config",
-  "daemon.write_terminal_data",
-  "daemon.write_workspace_file_content",
-  "droid.execute_rewind",
-  "droid.kill_worker_session",
-  "droid.remove_mcp_server",
+/** Consequential configure effects, keyed by the reviewed method. */
+const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confirmation"]>>([
+  ["daemon.add_marketplace", "shared_impact"],
+  ["daemon.add_mcp_server", "shared_impact"],
+  ["daemon.apply_automation_config", "destructive"],
+  ["daemon.apply_user_preferences", "destructive"],
+  ["daemon.archive_session", "destructive"],
+  ["daemon.cleanup_worktree", "destructive"],
+  ["daemon.clear_mcp_auth", "destructive"],
+  ["daemon.create_automation", "shared_impact"],
+  ["daemon.create_cron", "shared_impact"],
+  ["daemon.create_pr", "shared_impact"],
+  ["daemon.delete_automation", "destructive"],
+  ["daemon.delete_cron", "destructive"],
+  ["daemon.delete_custom_model", "destructive"],
+  ["daemon.delete_worktree_setup_profile", "destructive"],
+  ["daemon.dispatch_automation_run", "spending"],
+  ["daemon.execute_rewind", "destructive"],
+  ["daemon.fork_automation", "shared_impact"],
+  ["daemon.git_push", "destructive"],
+  ["daemon.hold_session_crons", "shared_impact"],
+  ["daemon.install_plugin", "shared_impact"],
+  ["daemon.kill_worker_session", "destructive"],
+  ["daemon.pause_automation", "shared_impact"],
+  ["daemon.remove_marketplace", "destructive"],
+  ["daemon.remove_mcp_server", "destructive"],
+  ["daemon.resume_automation", "spending"],
+  ["daemon.resume_session_crons", "spending"],
+  ["daemon.run_automation", "spending"],
+  ["daemon.set_plugin_enabled", "shared_impact"],
+  ["daemon.sf.create_workstream", "shared_impact"],
+  ["daemon.sf.delete_workstream", "destructive"],
+  ["daemon.sf.publish_workstream_content", "shared_impact"],
+  ["daemon.sf.update_workstream", "shared_impact"],
+  ["daemon.toggle_mcp_server", "shared_impact"],
+  ["daemon.toggle_mcp_tool", "shared_impact"],
+  ["daemon.trust_folder", "shared_impact"],
+  ["daemon.uninstall_plugin", "destructive"],
+  ["daemon.update_automation", "shared_impact"],
+  ["daemon.update_automation_model", "shared_impact"],
+  ["daemon.update_automation_privacy", "shared_impact"],
+  ["daemon.update_automation_prompt", "shared_impact"],
+  ["daemon.update_automation_schedule", "shared_impact"],
+  ["daemon.update_cron", "shared_impact"],
+  ["daemon.update_marketplace", "shared_impact"],
+  ["daemon.update_mcp_config", "destructive"],
+  ["daemon.update_plugin", "shared_impact"],
+  ["daemon.update_session_defaults", "shared_impact"],
+  ["daemon.upsert_custom_model", "shared_impact"],
+  ["daemon.write_terminal_data", "destructive"],
+  ["daemon.write_workspace_file_content", "destructive"],
+  ["droid.add_mcp_server", "shared_impact"],
+  ["droid.clear_mcp_auth", "destructive"],
+  ["droid.execute_rewind", "destructive"],
+  ["droid.kill_worker_session", "destructive"],
+  ["droid.remove_mcp_server", "destructive"],
+  ["droid.toggle_mcp_server", "shared_impact"],
+  ["droid.toggle_mcp_tool", "shared_impact"],
 ])
 
 /** Parameters that can carry tokens or other secrets a reply must never echo. */
@@ -347,12 +355,13 @@ export const semanticsOf = (method: string): MethodSemantics => {
     }
   }
 
-  const destructive = DESTRUCTIVE_CONFIGURE_METHODS.has(method)
+  const confirmation = CONFIRMATION_METHODS.get(method)
 
-  if (destructive || CONFIGURE_METHODS.has(method)) {
+  if (confirmation !== undefined || CONFIGURE_METHODS.has(method)) {
     return {
       effect: "configure",
-      destructive,
+      destructive: confirmation === "destructive",
+      confirmation,
       initialize,
       sensitive: SENSITIVE_METHODS.has(method),
       description: descriptionOf(method),

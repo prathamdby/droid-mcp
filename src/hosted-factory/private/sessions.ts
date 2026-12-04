@@ -113,6 +113,7 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
 
   const createRemoteSession: Definition<CreateSessionInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_create_remote_session",
+    confirmation: { kind: "spending" },
     description:
       "Create a hosted session on the cloud computer `computerId`, optionally in `cwd` and " +
       "with `sessionSettings` such as the model." +
@@ -196,6 +197,7 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
 
   const updateRemoteSession: Definition<UpdateSessionInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_update_remote_session",
+    confirmation: { kind: "shared_impact" },
     description: "Change a hosted session's settings." + HOSTED,
     inputSchema: schemaOf({
       sessionId: { type: "string" },
@@ -233,6 +235,7 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
 
   const deleteRemoteSession: Definition<SessionInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_delete_remote_session",
+    confirmation: { kind: "destructive" },
     description:
       "Delete a hosted session and its messages. Destructive; confirm before calling." + HOSTED,
     inputSchema: schemaOf({
@@ -358,6 +361,7 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     ctx,
     {
       id: "rest_post_remote_session_message",
+      confirmation: { kind: "spending" },
       description:
         "Send a user message (`text`, with optional images, files, or sender) to a hosted " +
         "session and start its turn. Returns the message id and session status; read replies " +

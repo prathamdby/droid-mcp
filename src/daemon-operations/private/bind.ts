@@ -516,6 +516,8 @@ const buildDefinition = (
 
   const definition: Definition<Readonly<Record<string, Schema.Json>>, Schema.Json> = {
     facts,
+    confirmation:
+      semantics.confirmation === undefined ? undefined : { kind: semantics.confirmation },
     decode,
     target: () => targetRef,
     demand,

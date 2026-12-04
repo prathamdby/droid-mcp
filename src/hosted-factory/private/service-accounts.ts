@@ -91,6 +91,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
 
   const createServiceAccount: Definition<CreateAccountInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_create_service_account",
+    confirmation: { kind: "shared_impact" },
     description:
       "Create a service account from `name` and `status` (active or inactive), with an " +
       "optional `description`. It has no API key until rest_create_service_account_api_key.",
@@ -164,6 +165,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
 
   const updateServiceAccount: Definition<UpdateAccountInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_update_service_account",
+    confirmation: { kind: "shared_impact" },
     description:
       "Change a service account's `description` or `status`; an inactive account's keys " +
       "stop working.",
@@ -203,6 +205,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
 
   const deleteServiceAccount: Definition<AccountInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_delete_service_account",
+    confirmation: { kind: "destructive" },
     description:
       "Delete a service account and disable its keys. Destructive; confirm before calling.",
     inputSchema: schemaOf({ serviceAccountId: { type: "string" } }),
@@ -249,6 +252,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
     ctx,
     {
       id: "rest_create_service_account_api_key",
+      confirmation: { kind: "shared_impact" },
       description:
         "Mint an API key named `name` for a service account, optionally expiring at " +
         "`expiresAt` (epoch ms). Returns its metadata and a notice; the one-time value is " +
@@ -303,6 +307,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
     ctx,
     {
       id: "rest_rotate_service_account_api_key",
+      confirmation: { kind: "destructive" },
       description:
         "Replace an API key with a new one. `body` is optional: `expiresAt` sets the new " +
         "key's expiry and `gracePeriodMinutes` keeps the old key valid; without them the old " +
@@ -366,6 +371,7 @@ export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<Bind
     ctx,
     {
       id: "rest_revoke_service_account_api_key",
+      confirmation: { kind: "destructive" },
       description:
         "Revoke an API key so it stops working at once. Destructive; confirm before calling.",
       inputSchema: schemaOf({ serviceAccountId: { type: "string" }, keyId: { type: "string" } }),

@@ -1356,6 +1356,71 @@ const batchFixtures = (services: Services, counter: { count: number }): Operatio
 }
 
 describe("batch", () => {
+  it("rejects preview tokens supplied through direct and whole-argument references", () => {
+    const services = makeServices()
+    const who = makeInvocation(services.callers, "alice")
+    const performed = { count: 0 }
+
+    const definition: Definition<Schema.Json, Schema.Json> = {
+      facts: {
+        id: "daemon_delete",
+        family: "daemon",
+        description: "Delete after confirmation.",
+        inputSchema: { type: "object" },
+        effect: "write",
+        replay: "no_retry",
+        annotations: destructiveAnnotations,
+      },
+      confirmation: { kind: "destructive" },
+      decode: (input) => Effect.succeed(input),
+      target: () => systemTarget,
+      demand: (): Demand => ({ effect: "write" }),
+      perform: () => {
+        performed.count += 1
+
+        return Effect.succeed({ deleted: true })
+      },
+      classify: (_input, output) => ({ payload: ReleasePayload.JsonValue({ value: output }) }),
+    }
+
+    const entries = [services.capabilities.bind(definition)]
+    const catalog = Effect.runSync(services.capabilities.assemble(entries))
+    const view = createView({ roster: buildRoster(catalog, entries), profile: "compact" })
+
+    const direct = expectFailure(
+      run(
+        services.presentation.batch(view, who, {
+          steps: [
+            { id: "preview", name: "daemon_delete" },
+            {
+              id: "confirm",
+              name: "daemon_delete",
+              arguments: { confirmToken: { $from: "preview", path: "/confirmToken" } },
+            },
+          ],
+        }),
+      ),
+    )
+
+    expect(direct).toBeInstanceOf(InvalidBatch)
+    expect(direct.code).toBe("invalid_reference")
+    expect(performed.count).toBe(0)
+
+    const nested = succeed(
+      services.presentation.batch(view, who, {
+        steps: [
+          { id: "preview", name: "daemon_delete" },
+          { id: "confirm", name: "daemon_delete", arguments: { $from: "preview" } },
+        ],
+      }),
+    )
+
+    expect(nested.steps[0]?.status).toBe("ok")
+    expect(nested.steps[1]?.status).toBe("failed")
+    expect(nested.steps[1]?.failure?.code).toBe("invalid_reference")
+    expect(performed.count).toBe(0)
+  })
+
   it("runs steps sequentially in order", () => {
     const services = makeServices()
     const who = makeInvocation(services.callers, "alice")

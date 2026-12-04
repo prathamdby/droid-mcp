@@ -27,6 +27,7 @@ import type { EmbeddedOptions, EmbeddedResult, EmbeddedRuntime } from "./types.t
 const failureCode = (failure: { readonly _tag: string }): string =>
   Match.value(failure._tag).pipe(
     Match.when("InvalidInput", () => "invalid_arguments"),
+    Match.when("ConfirmationInvalid", () => "confirmation_invalid"),
     Match.when("OperationNotFound", () => "unknown_operation"),
     Match.when("GuidanceRequired", () => "guidance_required"),
     Match.when("Denied", () => "denied"),

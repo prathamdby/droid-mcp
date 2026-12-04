@@ -120,6 +120,7 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
 
   const createWikiRun: Definition<OptionalBodyInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_create_wiki_run",
+    confirmation: { kind: "spending" },
     description:
       "Start a wiki generation run for a connected repository, for example with " +
       "`body: { repoUrl }`. Check rest_get_wiki_upload_access first." +
@@ -172,6 +173,7 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
 
   const deleteWikiRun: Definition<DeleteWikiRunInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_delete_wiki_run",
+    confirmation: { kind: "destructive" },
     description:
       "Delete a wiki run and its generated pages. Destructive; confirm before calling." +
       UNVERIFIED,
@@ -292,6 +294,7 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
     ctx,
     {
       id: "rest_update_wiki_privacy",
+      confirmation: { kind: "shared_impact" },
       description:
         "Change who can read a generated wiki; a wider level can expose its documentation. " +
         "Destructive; confirm before calling." +

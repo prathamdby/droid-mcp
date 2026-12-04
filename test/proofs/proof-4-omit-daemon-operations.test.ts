@@ -334,10 +334,28 @@ const inlineValue = (exit) => {
   return exit.value.value
 }
 
-const call = (view, who, name, input) =>
-  Effect.runPromiseExit(
+const call = async (view, who, name, input) => {
+  const first = await Effect.runPromiseExit(
     services.presentation.call(view, who, { name, arguments: input, maxBytes: 65536 }),
   )
+  const preview = Option.getOrUndefined(
+    Schema.decodeUnknownOption(
+      Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+    )(inlineValue(first)),
+  )
+
+  if (preview === undefined) return first
+
+  const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(input)
+
+  return Effect.runPromiseExit(
+    services.presentation.call(view, who, {
+      name,
+      arguments: { ...args, confirmToken: preview.confirmToken },
+      maxBytes: 65536,
+    }),
+  )
+}
 
 // ---------------------------------------------------------------------------
 // The proof body
@@ -1320,14 +1338,33 @@ describe("structural proof 4: omit daemon-operations", () => {
         // ---------------------------------------------------------------
         const parentRows: Array<MatrixRowReport> = []
 
-        const call = (view: View, caller: Invocation, name: string, input: Schema.Json) =>
-          Effect.runPromiseExit(
+        const call = async (view: View, caller: Invocation, name: string, input: Schema.Json) => {
+          const first = await Effect.runPromiseExit(
             services.presentation.call(view, caller, {
               name,
               arguments: input,
               maxBytes: 65_536,
             }),
           )
+
+          const preview = Option.getOrUndefined(
+            Schema.decodeUnknownOption(
+              Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+            )(inlineValue(first)),
+          )
+
+          if (preview === undefined) return first
+
+          const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(input)
+
+          return Effect.runPromiseExit(
+            services.presentation.call(view, caller, {
+              name,
+              arguments: { ...args, confirmToken: preview.confirmToken },
+              maxBytes: 65_536,
+            }),
+          )
+        }
 
         const pushRow = async (
           label: string,

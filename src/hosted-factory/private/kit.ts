@@ -26,6 +26,7 @@ import {
 import type {
   BoundOperation,
   CapabilitiesApi,
+  ConfirmationPolicy,
   Definition,
   JsonSchemaObject,
   OperationAnnotations,
@@ -396,6 +397,7 @@ export const join = (...parts: ReadonlyArray<string | undefined>): string | unde
 
 export interface OperationParts<I> {
   readonly id: string
+  readonly confirmation?: ConfirmationPolicy<I>
   readonly description: string
   readonly inputSchema: JsonSchemaObject
   readonly annotations: OperationAnnotations
@@ -479,6 +481,7 @@ export const hostedOperation = <I>(
 
   return {
     facts,
+    confirmation: parts.confirmation,
     decode: parts.decode,
     target: parts.target,
     demand: parts.demand ?? (() => ({ effect: parts.effect })),

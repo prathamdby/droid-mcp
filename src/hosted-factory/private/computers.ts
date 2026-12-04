@@ -211,6 +211,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const createComputer: Definition<CreateComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_create_computer",
+    confirmation: { kind: "spending" },
     description:
       "Create a cloud computer. Pass `source` to build it from an Environment, a template, " +
       "or another computer.",
@@ -281,6 +282,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const deleteComputer: Definition<ComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_delete_computer",
+    confirmation: { kind: "destructive" },
     description: "Delete a cloud computer. Destructive; confirm before calling.",
     inputSchema: schemaOf({ computerId: { type: "string" } }),
     annotations: destructiveAnnotations,
@@ -307,6 +309,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const restartComputer: Definition<RestartComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_restart_computer",
+    confirmation: { kind: "shared_impact" },
     description: "Restart a cloud computer: `resume` (the default upstream) or a full `reboot`.",
     inputSchema: schemaOf({ computerId: { type: "string" }, mode: { type: "string" } }),
     annotations: writeAnnotations,
@@ -472,6 +475,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const updateComputer: Definition<UpdateComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_update_computer",
+    confirmation: { kind: "shared_impact" },
     description:
       "Update a cloud computer's name, host, remote user, or identity key. " +
       "Members of `body` other than the documented ones are forwarded as given.",
@@ -511,6 +515,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const refreshComputer: Definition<ComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_refresh_computer",
+    confirmation: { kind: "shared_impact" },
     description:
       "Push the current configuration and secrets to a cloud computer; returns how many were set.",
     inputSchema: schemaOf({ computerId: { type: "string" } }),
@@ -529,6 +534,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
 
   const retryInstallDeps: Definition<ComputerInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_retry_install_deps",
+    confirmation: { kind: "shared_impact" },
     description:
       "Retry dependency installation on a cloud computer. Upstream answers 409 while an " +
       "installation is already running.",
@@ -578,6 +584,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
     ctx,
     {
       id: "rest_bulk_create_computers",
+      confirmation: { kind: "spending" },
       description:
         "Create `quantity` cloud computers named from `namePrefix`. The result lists the " +
         "computers created and may carry an error when fewer than requested were made.",
@@ -723,6 +730,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
   const completeComputerFileUpload: Definition<CompleteFileUploadInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_complete_computer_file_upload",
+      confirmation: { kind: "shared_impact" },
       description:
         "Finish an upload started by rest_create_computer_file_upload and place the file on " +
         "the computer, optionally at `destPath`. Upstream answers 409 for a transfer that " +

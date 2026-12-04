@@ -26,6 +26,7 @@ import {
 import type {
   BoundOperation,
   CapabilitiesApi,
+  ConfirmationPolicy,
   Definition,
   JsonSchemaObject,
   OperationAnnotations,
@@ -487,6 +488,7 @@ const partPath = (spaceId: string, fileId: string, partIndex: number): string | 
 
 interface OperationParts<I, O> {
   readonly id: string
+  readonly confirmation?: ConfirmationPolicy<I>
   readonly description: string
   readonly inputSchema: JsonSchemaObject
   readonly annotations: OperationAnnotations
@@ -528,6 +530,7 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
   })
 
   const operation = <I, O>(parts: OperationParts<I, O>): Definition<I, O> => ({
+    confirmation: parts.confirmation,
     facts: {
       id: parts.id,
       family: "context",
@@ -595,6 +598,10 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const createSpace: Definition<CreateSpaceInput, Schema.Json> = operation({
     id: "context_create_space",
+    confirmation: {
+      kind: "shared_impact",
+      describe: ({ accessScope }) => "Create a Context space with " + accessScope + " access.",
+    },
     description:
       "Create a Context space named `name` (1-120 characters). `accessScope: organization` " +
       "opens it to the whole organization; `members` limits it to its members.",
@@ -960,6 +967,11 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const deleteDocument: Definition<DeleteDocumentInput, Schema.Json> = operation({
     id: "context_delete_document",
+    confirmation: {
+      kind: "destructive",
+      describe: ({ spaceId, documentId, expectedVersion }) =>
+        `Retire document ${documentId} at version ${expectedVersion} in Context space ${spaceId}.`,
+    },
     description:
       "Delete a document, provided `expectedVersion` is still its current version (HTTP 409 " +
       "with `currentVersion` otherwise). Returns the retired document's metadata. " +
@@ -1169,6 +1181,10 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const deleteFile: Definition<DeleteFileInput, { readonly ok: true }> = operation({
     id: "context_delete_file",
+    confirmation: {
+      kind: "destructive",
+      describe: ({ spaceId, fileId }) => `Delete file ${fileId} in Context space ${spaceId}.`,
+    },
     description:
       "Cancel a pending upload so it stops counting against the space's quota. Returns " +
       "{ ok: true }. Destructive; confirm before calling.",

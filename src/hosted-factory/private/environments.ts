@@ -99,6 +99,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     ctx,
     {
       id: "rest_create_environment",
+      confirmation: { kind: "spending" },
       description:
         "Create an Environment from `name` and `repositories` and start its first build. " +
         "Returns the new id and build id.",
@@ -196,6 +197,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     ctx,
     {
       id: "rest_update_environment",
+      confirmation: { kind: "shared_impact" },
       description:
         "Update an Environment's name, repositories, setup script, or source; a change that " +
         "affects the image starts a new build.",
@@ -252,6 +254,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const deleteEnvironment: Definition<EnvironmentInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_delete_environment",
+    confirmation: { kind: "destructive" },
     description:
       "Delete an Environment. Upstream answers 409 when it cannot be deleted. " +
       "Destructive; confirm before calling.",
@@ -280,6 +283,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const ensureDefaultEnvironment: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_ensure_default_environment",
+    confirmation: { kind: "spending" },
     description:
       "Make sure the caller has a default Environment, creating one if needed. Safe to " +
       "repeat; returns { ok: true }.",
@@ -311,6 +315,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
   const setDefaultEnvironment: Definition<SetDefaultEnvironmentInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_set_default_environment",
+      confirmation: { kind: "shared_impact" },
       description:
         "Make `environmentId` the default Environment, replacing the current default for " +
         "everyone who relies on it. Destructive; confirm before calling.",
@@ -449,6 +454,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const retryEnvironmentBuild: Definition<EnvironmentInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_retry_environment_build",
+    confirmation: { kind: "spending" },
     description:
       "Start a new build of an Environment. Upstream answers 409 while a build is running.",
     inputSchema: schemaOf({ environmentId: { type: "string" } }),
@@ -471,6 +477,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
 
   const cancelEnvironmentBuild: Definition<BuildInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_cancel_environment_build",
+    confirmation: { kind: "destructive" },
     description:
       "Cancel a running Environment build. Upstream answers 409 when the build is not " +
       "running. Destructive; confirm before calling.",

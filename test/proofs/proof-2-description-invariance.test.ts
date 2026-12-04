@@ -39,6 +39,7 @@ import {
   presentationLayer,
 } from "../../src/presentation/index.ts"
 import { CallFailure, Presented } from "../../src/presentation/index.ts"
+import type { View } from "../../src/presentation/index.ts"
 import { Sessions, sessionsLayer } from "../../src/sessions/index.ts"
 import { Turns, turnsLayer } from "../../src/turns/index.ts"
 import { workspacesLayer } from "../../src/workspace/index.ts"
@@ -359,6 +360,28 @@ const jsonOfReleased = (released: Released<"client">): Schema.Json => {
   return Option.isSome(json) ? json.value : null
 }
 
+const confirmPreview = async <A, E>(
+  invoke: (input: Schema.Json) => Promise<Exit.Exit<A, E>>,
+  input: Schema.Json,
+  jsonOf: (value: A) => Schema.Json,
+): Promise<Exit.Exit<A, E>> => {
+  const first = await invoke(input)
+
+  if (Exit.isFailure(first)) return first
+
+  const preview = Option.getOrUndefined(
+    Schema.decodeUnknownOption(
+      Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+    )(jsonOf(first.value)),
+  )
+
+  if (preview === undefined) return first
+
+  const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(input)
+
+  return invoke({ ...args, confirmToken: preview.confirmToken })
+}
+
 const adversarialText = (facts: {
   readonly id: string
   readonly family: string
@@ -628,14 +651,23 @@ describe("structural proof 2: replace every operation description", () => {
         const unacknowledged = admit(services, "unacknowledged")
 
         // Pre-create the context space the success rows write into.
-        const spaceRelease = await Effect.runPromise(
-          services.capabilities.invoke(baselineCatalog, acknowledged, "context_create_space", {
-            name: "proof2-space",
-            accessScope: "organization",
-          }),
+        const spaceExit = await confirmPreview(
+          (input) =>
+            Effect.runPromiseExit(
+              services.capabilities.invoke(
+                baselineCatalog,
+                acknowledged,
+                "context_create_space",
+                input,
+              ),
+            ),
+          { name: "proof2-space", accessScope: "organization" },
+          jsonOfReleased,
         )
 
-        const spaceJson = jsonOfReleased(spaceRelease)
+        if (!Exit.isSuccess(spaceExit)) throw new Error("failed to create proof Context space")
+
+        const spaceJson = jsonOfReleased(spaceExit.value)
         const spaceId = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String }))(spaceJson).id
 
         const rows = matrixRows(sandbox, spaceId)
@@ -783,7 +815,11 @@ describe("structural proof 2: replace every operation description", () => {
         }
 
         await runInvokeMatrix((catalog, who, id, input) =>
-          Effect.runPromiseExit(services.capabilities.invoke(catalog, who, id, input)),
+          confirmPreview(
+            (next) => Effect.runPromiseExit(services.capabilities.invoke(catalog, who, id, next)),
+            input,
+            jsonOfReleased,
+          ),
         )
 
         // Wire evidence at the daemon peer: denial rows never dispatched a
@@ -845,6 +881,16 @@ describe("structural proof 2: replace every operation description", () => {
           return { kind: "presented" }
         }
 
+        const callRow = (view: View, caller: Invocation, id: string, input: Schema.Json) =>
+          confirmPreview(
+            (next) =>
+              Effect.runPromiseExit(
+                services.presentation.call(view, caller, { name: id, arguments: next }),
+              ),
+            input,
+            (presented) => (Presented.$is("Inline")(presented) ? presented.value : null),
+          )
+
         let callExecution = 0
 
         for (const invokeCase of invokeCases) {
@@ -854,19 +900,9 @@ describe("structural proof 2: replace every operation description", () => {
             const mutatedInput = row.input(1000 + callExecution)
             callExecution += 1
 
-            const baselineExit = await Effect.runPromiseExit(
-              services.presentation.call(baselineView, invokeCase.who, {
-                name: row.id,
-                arguments: baselineInput,
-              }),
-            )
+            const baselineExit = await callRow(baselineView, invokeCase.who, row.id, baselineInput)
 
-            const mutatedExit = await Effect.runPromiseExit(
-              services.presentation.call(mutatedView, invokeCase.who, {
-                name: row.id,
-                arguments: mutatedInput,
-              }),
-            )
+            const mutatedExit = await callRow(mutatedView, invokeCase.who, row.id, mutatedInput)
 
             const baselineFingerprint = fingerprintCallExit(baselineExit)
             const mutatedFingerprint = fingerprintCallExit(mutatedExit)

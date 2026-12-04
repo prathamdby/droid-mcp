@@ -55,6 +55,7 @@ export const billingBinders = (ctx: OperationContext): ReadonlyArray<BindOperati
 
   const setOveragePreference: Definition<SetOverageInput, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_set_billing_overage_preference",
+    confirmation: { kind: "spending" },
     description:
       "Set the subscription overage preference (`/limits`) to `droidCore` or `extraUsage` " +
       "for turns after Standard token rate limits reach 100%; requires `canManageOverage`.",

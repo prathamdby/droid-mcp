@@ -186,6 +186,31 @@ const invokeJson = (
   input: Schema.Json,
 ) => services.capabilities.invoke(catalog, who, id, input)
 
+const ConfirmationPreview = Schema.Struct({
+  preview: Schema.Literal(true),
+  confirmToken: Schema.NonEmptyString,
+})
+
+const invokeConfirmed = (
+  services: ReturnType<typeof makeServices>,
+  catalog: Parameters<typeof services.capabilities.invoke>[0],
+  who: Invocation,
+  id: string,
+  input: Readonly<Record<string, Schema.Json>>,
+) =>
+  Effect.gen(function* () {
+    const before = api.requests.length
+    const released = yield* invokeJson(services, catalog, who, id, input)
+    const preview = Schema.decodeUnknownSync(ConfirmationPreview)(jsonOf(released))
+
+    expect(api.requests).toHaveLength(before)
+
+    return yield* invokeJson(services, catalog, who, id, {
+      ...input,
+      confirmToken: preview.confirmToken,
+    })
+  })
+
 // ---------------------------------------------------------------------------
 // Fake API lifecycle
 // ---------------------------------------------------------------------------
@@ -405,6 +430,56 @@ describe("operation binding coverage", () => {
     const exit = await runEffect(bindCatalog(services, installation(api)))
 
     expect(Exit.isSuccess(exit)).toBe(true)
+  })
+
+  it("requires preview and confirmation for every consequential hosted mutation", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+
+    const who = makeInvocation(services.callers, "confirmation-schema")
+
+    const descriptions = expectSuccess(
+      await runEffect(services.capabilities.available(catalog, who)),
+    )
+
+    const required = [
+      "rest_delete_remote_session",
+      "rest_delete_wiki_run",
+      "rest_delete_computer",
+      "rest_delete_environment",
+      "rest_delete_service_account",
+      "rest_revoke_service_account_api_key",
+      "rest_set_billing_overage_preference",
+      "rest_set_organization_global_limit",
+      "rest_set_organization_group_limits",
+      "rest_set_organization_user_limits",
+      "rest_invite_organization_user",
+      "rest_remove_organization_user",
+      "rest_update_organization_computer_secrets",
+      "rest_create_computer",
+      "rest_bulk_create_computers",
+      "rest_create_environment",
+      "rest_create_service_account",
+      "rest_create_service_account_api_key",
+      "rest_rotate_service_account_api_key",
+      "rest_create_wiki_run",
+      "rest_update_wiki_privacy",
+      "rest_edit_ci_workflow",
+      "rest_create_remote_session",
+      "rest_update_remote_session",
+      "rest_refresh_computer",
+    ]
+
+    const object = Schema.Record(Schema.String, Schema.Json)
+
+    for (const id of required) {
+      const schema = descriptions.find((description) => description.id === id)?.inputSchema
+      const properties = schema?.["properties"]
+
+      expect(Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken"), id).toBe(
+        true,
+      )
+    }
   })
 
   it("advertises the nested wiki search and file upload inputs", async () => {
@@ -639,7 +714,16 @@ describe("end-to-end invocation against the fake hosted API", () => {
     id: string,
     input: Schema.Json,
   ): Promise<Schema.Json> => {
-    const released = expectSuccess(await runEffect(invokeJson(services, catalog, who, id, input)))
+    const description = await Effect.runPromise(services.capabilities.describe(catalog, who, id))
+    const properties = description.inputSchema["properties"]
+    const object = Schema.Record(Schema.String, Schema.Json)
+    const gated = Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken")
+
+    const operation = gated
+      ? invokeConfirmed(services, catalog, who, id, Schema.decodeUnknownSync(object)(input))
+      : invokeJson(services, catalog, who, id, input)
+
+    const released = expectSuccess(await runEffect(operation))
 
     return jsonOf(released)
   }
@@ -707,7 +791,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(updated).toMatchObject({ name: "renamed" })
 
     const restartedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_restart_computer", { computerId }),
+      invokeConfirmed(services, catalog, who, "rest_restart_computer", { computerId }),
     )
 
     const restartedReleased = expectSuccess(restartedExit)
@@ -715,7 +799,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(restartedReleased.payload).toEqual(ReleasePayload.Empty())
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_computer", { computerId }),
+      invokeConfirmed(services, catalog, who, "rest_delete_computer", { computerId }),
     )
 
     const deletedReleased = expectSuccess(deletedExit)
@@ -746,7 +830,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     const buildId = createdEnv.buildId
 
     const cancelledExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_cancel_environment_build", {
+      invokeConfirmed(services, catalog, who, "rest_cancel_environment_build", {
         environmentId,
         buildId,
       }),
@@ -788,7 +872,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(messages).toMatchObject({ messages: expect.any(Array) })
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_remote_session", { sessionId }),
+      invokeConfirmed(services, catalog, who, "rest_delete_remote_session", { sessionId }),
     )
 
     expect(Exit.isSuccess(deletedExit)).toBe(true)
@@ -806,7 +890,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(created).toBeDefined()
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_wiki_run", { wikiRunId: "w-1" }),
+      invokeConfirmed(services, catalog, who, "rest_delete_wiki_run", { wikiRunId: "w-1" }),
     )
 
     expect(Exit.isSuccess(deletedExit)).toBe(true)
@@ -1015,7 +1099,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
 
     if (minted !== undefined) {
       const revokedExit = await runEffect(
-        invokeJson(services, catalog, who, "rest_revoke_service_account_api_key", {
+        invokeConfirmed(services, catalog, who, "rest_revoke_service_account_api_key", {
           serviceAccountId: "sa-1",
           keyId: minted.id,
         }),
@@ -1089,7 +1173,7 @@ describe("absent, empty and null result preservation", () => {
 
     const released = expectSuccess(
       await runEffect(
-        invokeJson(services, catalog, who, "rest_delete_computer", { computerId: "c-1" }),
+        invokeConfirmed(services, catalog, who, "rest_delete_computer", { computerId: "c-1" }),
       ),
     )
 
@@ -1168,7 +1252,7 @@ describe("bound failure vocabulary", () => {
     })
 
     const rejected = await runEffect(
-      invokeJson(services, catalog, who, "rest_create_computer", { name: "valid-name" }),
+      invokeConfirmed(services, catalog, who, "rest_create_computer", { name: "valid-name" }),
     )
 
     const error = expectFailure(rejected)
@@ -1206,7 +1290,7 @@ describe("bound failure vocabulary", () => {
     const before = api.requests.length
 
     const exit = await Effect.runPromiseExit(
-      invokeJson(services, catalog, who, "rest_create_computer", { name: "slow" }),
+      invokeConfirmed(services, catalog, who, "rest_create_computer", { name: "slow" }),
     )
 
     const error = expectFailure(exit)
@@ -1265,7 +1349,7 @@ describe("request secret and minted value classification", () => {
     }))
 
     const exit = await runEffect(
-      invokeJson(services, catalog, who, "rest_update_organization_computer_secrets", {
+      invokeConfirmed(services, catalog, who, "rest_update_organization_computer_secrets", {
         body: {
           upsert: [{ key: "NEW_KEY", value: secretValue }],
           delete: [],
@@ -1292,7 +1376,7 @@ describe("request secret and minted value classification", () => {
 
     const released = expectSuccess(
       await runEffect(
-        invokeJson(services, catalog, who, "rest_create_service_account_api_key", {
+        invokeConfirmed(services, catalog, who, "rest_create_service_account_api_key", {
           serviceAccountId: "sa-1",
           body: { name: "minted-test" },
         }),
