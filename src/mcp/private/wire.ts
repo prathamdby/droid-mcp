@@ -253,7 +253,14 @@ export const renderDiscovery = (page: DiscoveryPage): Schema.Json =>
         })
       }
 
-      return { tools: entries, unknown: [...variant.unknown] }
+      const out = {
+        tools: entries,
+        unknown: [...variant.unknown],
+      }
+
+      return variant.replacements.length === 0
+        ? out
+        : { ...out, replacements: variant.replacements }
     }),
     Match.exhaustive,
   )

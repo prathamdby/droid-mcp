@@ -824,6 +824,93 @@ describe("mcp: guidance acknowledgment", () => {
 // ---------------------------------------------------------------------------
 
 describe("mcp: compact dispatch end-to-end", () => {
+  it("refuses malformed tools/call envelopes before looking up or running a tool", async () => {
+    const services = buildHarness()
+
+    try {
+      const { endpoint, conversation } = await Effect.runPromise(bindEndpoint(services, "alice"))
+
+      const invalid: ReadonlyArray<Schema.Json> = [
+        { name: "", arguments: {} },
+        { name: "skill_read", arguments: null },
+        { name: "skill_read", arguments: [] },
+        { name: "skill_read", _meta: [] },
+        { name: "skill_read", arguments: {}, unexpected: true },
+      ]
+
+      for (const params of invalid) {
+        const reply = await receive(endpoint, request(8, "tools/call", params))
+
+        expect(errorData(reply).code).toBe("invalid_arguments")
+      }
+
+      expect(toolFailure(await callTool(endpoint, "skill_read", { unknown: true })).code).toBe(
+        "invalid_arguments",
+      )
+      expect(hasReceipt(services, conversation)).toBe(false)
+
+      const valid = await receive(
+        endpoint,
+        request(9, "tools/call", {
+          name: "skill_read",
+          _meta: { progressToken: "local-probe" },
+        }),
+      )
+
+      expect(toolResult(valid)).toMatchObject({ uri: "skill://droid/SKILL.md" })
+      expect(hasReceipt(services, conversation)).toBe(true)
+    } finally {
+      await services.close()
+    }
+  })
+
+  it("rejects unknown keys and malformed compact controls before dispatching any batch step", async () => {
+    const services = buildHarness()
+
+    try {
+      const { endpoint } = await Effect.runPromise(bindEndpoint(services, "alice"))
+
+      const invalid: ReadonlyArray<readonly [string, Schema.Json]> = [
+        ["tools_search", { unexpected: 1 }],
+        ["tools_describe", { names: ["session_list"], unexpected: 1 }],
+        ["tools_describe", { names: ["session_list", 1] }],
+        ["tool_call", { name: "session_list", unexpected: 1 }],
+        ["tool_call", { name: "" }],
+        ["tool_call", { name: "session_list", arguments: null }],
+        ["tool_call", { name: "session_list", arguments: [] }],
+        ["tool_call", { name: "session_list", select: null }],
+        ["tool_call", { name: "session_list", maxBytes: "1" }],
+        ["tool_call", { name: "session_list", maxBytes: 1 }],
+        ["tool_call", { name: "session_list", maxBytes: 1024.5 }],
+        ["tool_call", { name: "session_list", maxBytes: 262145 }],
+        ["batch", { steps: [{ name: "session_list" }], unexpected: 1 }],
+        ["batch", { steps: [{ name: "session_list" }], maxBytes: null }],
+        ["batch", { steps: [{ name: "session_list" }], stopOnError: "no" }],
+        ["batch", { steps: [{ name: "" }] }],
+        ["batch", { steps: [{ name: "session_list", arguments: null }] }],
+        ["batch", { steps: [{ name: "session_list", arguments: [] }] }],
+        ["batch", { steps: [{ name: "session_list", select: 1 }] }],
+        ["batch", { steps: [{ name: "session_list", id: "x".repeat(121) }] }],
+        ["batch", { steps: [{ name: "session_list" }, { name: "session_list", unexpected: 1 }] }],
+        ["result_read", { ref: "missing", unexpected: 1 }],
+        ["result_read", { ref: "missing", offset: "0" }],
+        ["result_read", { ref: "missing", length: null }],
+        ["result_read", { ref: "missing", select: 1 }],
+        ["result_read", { ref: "missing", limit: 1 }],
+        ["result_read", { ref: "missing", pointer: "/x" }],
+      ]
+
+      for (const [name, args] of invalid) {
+        expect(
+          toolFailure(await callTool(endpoint, name, args)).code,
+          JSON.stringify([name, args]),
+        ).toBe("invalid_arguments")
+      }
+    } finally {
+      await services.close()
+    }
+  })
+
   it("tools_search finds operations and tools_describe returns their schemas", async () => {
     const services = buildHarness()
 
@@ -1008,7 +1095,7 @@ describe("mcp: compact dispatch end-to-end", () => {
           { id: "budgeted-second", name: "session_stream", arguments: streamArguments },
         ],
         stopOnError: false,
-        maxBytes: 1,
+        maxBytes: 1_024,
       })
 
       const payload = asObject(toolResult(budgeted))

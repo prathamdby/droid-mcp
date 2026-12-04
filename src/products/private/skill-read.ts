@@ -1,11 +1,10 @@
 import * as Effect from "effect/Effect"
 
-import { TargetUnavailable } from "../../capabilities/index.ts"
+import { TargetUnavailable, decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { BoundOperation, Capabilities } from "../../capabilities/index.ts"
 import { ReleasePayload } from "../../disclosure/index.ts"
 import { CURRENT_GUIDE_EDITION } from "../../guidance/index.ts"
 import type { Guidance } from "../../guidance/index.ts"
-import { decodeEmptyArgs } from "./server-info.ts"
 
 export const bindSkillRead = (
   capabilities: Capabilities["Service"],
@@ -26,7 +25,7 @@ export const bindSkillRead = (
         openWorldHint: false,
       },
     },
-    decode: decodeEmptyArgs,
+    decode: decodeEmptyArguments,
     target: () => ({ kind: "system", id: "guidance" }),
     demand: () => ({ effect: "read", operation: "skill_read" }),
     // Only a direct carrier delivery records a receipt: dispatch callers can

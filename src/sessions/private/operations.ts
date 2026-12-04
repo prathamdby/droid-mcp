@@ -21,6 +21,7 @@ import {
   OperationUnverifiable,
   PeerFailure,
   TargetUnavailable,
+  decodeEmptyArguments,
 } from "../../capabilities/index.ts"
 import type {
   BoundOperation,
@@ -48,7 +49,6 @@ import {
   decodeSessionCreate,
   decodeSessionEvents,
   decodeSessionIdOnly,
-  decodeSessionList,
   decodeSessionRun,
   decodeSessionStream,
   decodeUpdateSettings,
@@ -457,7 +457,7 @@ export const buildSessionOperations = (
     effect: "read",
     replay: "safe_read",
     annotations: READ_ANNOTATIONS,
-    decode: decodeSessionList,
+    decode: decodeEmptyArguments,
     target: () => sessionTarget("*"),
     demand: (): Demand => ({
       effect: "read",

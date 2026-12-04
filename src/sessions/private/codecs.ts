@@ -8,7 +8,7 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
 import type { AutonomyLevel } from "../../authority/index.ts"
-import { InvalidInput } from "../../capabilities/index.ts"
+import { InvalidInput, strictArgumentOptions } from "../../capabilities/index.ts"
 import type { JsonSchemaObject } from "../../capabilities/index.ts"
 import { decisionRefLabel, PERMISSION_OUTCOMES } from "../../decisions/index.ts"
 import type { DecisionView } from "../../decisions/index.ts"
@@ -84,7 +84,7 @@ const decodeWith = <A>(
   schema: Schema.Codec<A, Schema.Json>,
   input: Schema.Json,
 ): Effect.Effect<A, InvalidInput> => {
-  const decoded = Schema.decodeUnknownOption(schema)(input)
+  const decoded = Schema.decodeUnknownOption(schema, strictArgumentOptions)(input)
 
   if (Option.isNone(decoded)) {
     return Effect.fail(
@@ -247,15 +247,7 @@ export const decodeSessionIdOnly = (
     Effect.as(requireNonBlank(operation, "sessionId", decoded.sessionId), decoded),
   )
 
-// 6. session_list
-const EmptyObjectSchema = Schema.Struct({})
-
-export type SessionListInput = Schema.Schema.Type<typeof EmptyObjectSchema>
-
-export const decodeSessionList = (
-  input: Schema.Json,
-): Effect.Effect<SessionListInput, InvalidInput> =>
-  decodeWith("session_list", EmptyObjectSchema, input)
+// 6. session_list uses the shared empty-arguments decoder.
 
 // 7. session_run
 const SessionRunInputSchema = Schema.Struct({

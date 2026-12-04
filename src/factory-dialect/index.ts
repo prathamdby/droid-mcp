@@ -274,11 +274,6 @@ const compiledOf = (document: JsonSchemaObject): Schema.Codec<Schema.Json> => {
   return compiled
 }
 
-const decodeWith =
-  (document: JsonSchemaObject) =>
-  (input: Schema.Json): Option.Option<Schema.Json> =>
-    Schema.decodeUnknownOption(compiledOf(document))(input)
-
 const makeBinding = (codec: GeneratedCodec): Binding<Schema.Json, Schema.Json> => {
   // SAFETY: both schema documents are emitted by the build-time extractor as
   // object-rooted JSON Schema; the generated type is structurally identical
@@ -286,17 +281,16 @@ const makeBinding = (codec: GeneratedCodec): Binding<Schema.Json, Schema.Json> =
   const paramsSchema = codec.params as JsonSchemaObject
   // SAFETY: see paramsSchema above; the same extraction guarantees the shape.
   const resultSchema = codec.result as JsonSchemaObject
-  const decode = decodeWith(paramsSchema)
-  const decodeResult = decodeWith(resultSchema)
+  const params = compiledOf(paramsSchema)
 
   return {
     method: codec.method,
     direction: codec.direction,
     paramsSchema,
     resultSchema,
-    decodeParams: decode,
-    encodeParams: (input) => decode(input),
-    decodeResult,
+    decodeParams: Schema.decodeUnknownOption(params, { onExcessProperty: "error" }),
+    encodeParams: Schema.decodeUnknownOption(params),
+    decodeResult: Schema.decodeUnknownOption(compiledOf(resultSchema)),
     brand: "ReviewedBinding",
   }
 }

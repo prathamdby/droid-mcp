@@ -44,10 +44,11 @@ import * as Stream from "effect/Stream"
 
 import type { Caller, Conversation } from "../caller/index.ts"
 import { sameCaller } from "../caller/index.ts"
+import { decodeEmptyArguments } from "../capabilities/index.ts"
 import { CURRENT_GUIDE_EDITION, Guidance } from "../guidance/index.ts"
 import type { GuideText } from "../guidance/index.ts"
-import { Presented, Presentation } from "../presentation/index.ts"
-import type { BatchStepRequest, View } from "../presentation/index.ts"
+import { Presented, Presentation, dispatchArgumentDecoder } from "../presentation/index.ts"
+import type { View } from "../presentation/index.ts"
 import { Sessions } from "../sessions/index.ts"
 import type { SessionChange, SessionSummary } from "../sessions/index.ts"
 import {
@@ -58,17 +59,8 @@ import {
   sessionIdOfPayload,
   statusOfPayload,
 } from "./private/forms.ts"
-import { KNOWN_METHODS, recordOf, stringField } from "./private/frames.ts"
-import {
-  isJsonObject,
-  readBatchArguments,
-  readNamesList,
-  readOptionalNumber,
-  readOptionalString,
-  readSearchArguments,
-  readToolCallParams,
-  readStreamDelivery,
-} from "./private/payloads.ts"
+import { KNOWN_METHODS, stringField } from "./private/frames.ts"
+import { isJsonObject, readToolCallParams, readStreamDelivery } from "./private/payloads.ts"
 import {
   parseCursor,
   parseResourceUri,
@@ -214,25 +206,6 @@ type CallRequestWire = {
   maxBytes?: number
 }
 
-type BatchStepWireInput = {
-  id?: string
-  name: string
-  arguments?: Schema.Json
-  select?: string
-}
-
-type BatchRequestWire = {
-  steps: ReadonlyArray<BatchStepRequest>
-  stopOnError: boolean
-  maxBytes?: number
-}
-
-type ResultRangeWire = {
-  offset?: number
-  length?: number
-  select?: string
-}
-
 // ---------------------------------------------------------------------------
 // Layer
 // ---------------------------------------------------------------------------
@@ -330,7 +303,11 @@ export const mcpLayer = (
               const doc = yield* Effect.result(guidance.document(CURRENT_GUIDE_EDITION, part))
 
               if (Result.isFailure(doc)) {
-                return failureReply(id, "resource_not_found", "no resource at " + uri)
+                return failureReply(
+                  id,
+                  "resource_not_found",
+                  "no resource at that URI; use resources/list",
+                )
               }
 
               // Acknowledge ONLY with the content in hand and ONLY for the
@@ -478,7 +455,13 @@ export const mcpLayer = (
                 readSessionEvents(id, variant.sessionId, variant.cursorText),
               ),
               Match.orElse(() =>
-                Effect.succeed(failureReply(id, "resource_not_found", "no resource at " + uri)),
+                Effect.succeed(
+                  failureReply(
+                    id,
+                    "resource_not_found",
+                    "no resource at that URI; use resources/list",
+                  ),
+                ),
               ),
             )
           }
@@ -684,9 +667,9 @@ export const mcpLayer = (
           ): Effect.Effect<McpReply> => {
             if (name === "tools_search") {
               return Effect.gen(function* () {
-                const query = readSearchArguments(args)
+                const query = dispatchArgumentDecoder(name)(args)
 
-                if (query === undefined) {
+                if (Option.isNone(query)) {
                   return renderToolFailure(
                     id,
                     "invalid_arguments",
@@ -694,7 +677,7 @@ export const mcpLayer = (
                   )
                 }
 
-                const page = yield* Effect.result(presentation.describe(view, who, query))
+                const page = yield* Effect.result(presentation.describe(view, who, query.value))
 
                 if (Result.isFailure(page)) {
                   return renderToolFailure(id, "internal_error", "discovery failed")
@@ -706,9 +689,17 @@ export const mcpLayer = (
 
             if (name === "tools_describe") {
               return Effect.gen(function* () {
-                const page = yield* Effect.result(
-                  presentation.describe(view, who, { names: readNamesList(args) }),
-                )
+                const query = dispatchArgumentDecoder(name)(args)
+
+                if (Option.isNone(query)) {
+                  return renderToolFailure(
+                    id,
+                    "invalid_arguments",
+                    "tools_describe needs 1 to 20 names",
+                  )
+                }
+
+                const page = yield* Effect.result(presentation.describe(view, who, query.value))
 
                 if (Result.isFailure(page)) {
                   return renderToolFailure(id, "invalid_arguments", "describe needs 1 to 20 names")
@@ -719,61 +710,44 @@ export const mcpLayer = (
             }
 
             if (name === "tool_call") {
-              const innerName = stringField(args, "name")
+              const decoded = dispatchArgumentDecoder(name)(args)
 
-              if (innerName === undefined) {
+              if (Option.isNone(decoded)) {
                 return Effect.succeed(
-                  renderToolFailure(id, "invalid_arguments", "tool_call needs a name"),
+                  renderToolFailure(
+                    id,
+                    "invalid_arguments",
+                    "tool_call needs a non-empty name, an optional arguments object and valid options",
+                  ),
                 )
               }
 
-              const inner = recordOf(args)
+              const call = decoded.value
 
               return runCall(
                 id,
-                innerName,
-                inner === undefined ? {} : (inner.arguments ?? {}),
-                stringField(args, "select"),
-                inner === undefined ? undefined : readOptionalNumber(inner, "maxBytes"),
-                innerName.startsWith("session_"),
+                call.name,
+                call.arguments ?? {},
+                call.select,
+                call.maxBytes,
+                call.name.startsWith("session_"),
                 "tool",
               )
             }
 
             if (name === "batch") {
               return Effect.gen(function* () {
-                const decoded = readBatchArguments(args)
+                const decoded = dispatchArgumentDecoder(name)(args)
 
-                if (decoded === undefined) {
+                if (Option.isNone(decoded)) {
                   return renderToolFailure(
                     id,
                     "invalid_arguments",
-                    "batch needs an array of valid steps",
+                    "batch needs valid options and steps with non-empty names and optional arguments objects",
                   )
                 }
 
-                const steps: Array<BatchStepRequest> = []
-
-                for (const step of decoded.steps) {
-                  const wire: BatchStepWireInput = { name: step.name }
-
-                  if (step.id !== undefined) wire.id = step.id
-
-                  if (step.stepArguments !== undefined) wire.arguments = step.stepArguments
-
-                  if (step.select !== undefined) wire.select = step.select
-
-                  steps.push(wire)
-                }
-
-                const batchRequest: BatchRequestWire = {
-                  steps,
-                  stopOnError: decoded.stopOnError,
-                }
-
-                if (decoded.maxBytes !== undefined) batchRequest.maxBytes = decoded.maxBytes
-
-                const report = yield* Effect.result(presentation.batch(view, who, batchRequest))
+                const report = yield* Effect.result(presentation.batch(view, who, decoded.value))
 
                 if (Result.isFailure(report)) {
                   return renderToolFailure(id, report.failure.code, report.failure.message)
@@ -785,27 +759,17 @@ export const mcpLayer = (
 
             // result_read
             return Effect.gen(function* () {
-              const ref = stringField(args, "ref")
+              const decoded = dispatchArgumentDecoder("result_read")(args)
 
-              if (ref === undefined) {
-                return renderToolFailure(id, "invalid_arguments", "result_read needs a ref")
+              if (Option.isNone(decoded)) {
+                return renderToolFailure(
+                  id,
+                  "invalid_arguments",
+                  "result_read needs a non-empty ref and valid paging options",
+                )
               }
 
-              const record = recordOf(args)
-
-              const range: ResultRangeWire = {}
-
-              if (record !== undefined) {
-                const offsetValue = readOptionalNumber(record, "offset")
-                const lengthValue = readOptionalNumber(record, "length")
-                const selectValue = readOptionalString(record, "select")
-
-                if (offsetValue !== undefined) range.offset = offsetValue
-
-                if (lengthValue !== undefined) range.length = lengthValue
-
-                if (selectValue !== undefined) range.select = selectValue
-              }
+              const { ref, ...range } = decoded.value
 
               const page = yield* Effect.result(presentation.continueResult(who, ref, range))
 
@@ -851,6 +815,12 @@ export const mcpLayer = (
 
             if (name === "skill_read") {
               return Effect.gen(function* () {
+                const valid = yield* Effect.result(decodeEmptyArguments(args))
+
+                if (Result.isFailure(valid)) {
+                  return renderToolFailure(id, "invalid_arguments", valid.failure.message)
+                }
+
                 const doc = yield* deliverRootDocument()
 
                 if (doc === undefined) {
@@ -956,7 +926,7 @@ export const mcpLayer = (
               const uri = stringField(params, "uri") ?? stringField(params, "name")
 
               if (uri !== SKILL_ROOT_URI) {
-                return failureReply(id, "skill_not_found", "no skill at " + String(uri))
+                return failureReply(id, "skill_not_found", "no skill at that URI; use skills/list")
               }
 
               const doc = yield* deliverRootDocument()
@@ -1026,7 +996,11 @@ export const mcpLayer = (
 
               if (parsed === undefined) {
                 return Effect.succeed(
-                  failureReply(id, "invalid_arguments", "tools/call needs a non-empty name"),
+                  failureReply(
+                    id,
+                    "invalid_arguments",
+                    "tools/call needs a non-empty name and an optional arguments object",
+                  ),
                 )
               }
 

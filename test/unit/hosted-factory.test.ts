@@ -926,6 +926,31 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(api.requests).toHaveLength(0)
   })
 
+  it("refuses unknown CI and billing control keys before any request", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+    const who = makeInvocation(services.callers, "strict-input")
+
+    for (const [operation, args] of [
+      ["rest_list_ci_jobs", { query: { page: 2 } }],
+      ["rest_scan_ci_repositories", { query: { page: 2 } }],
+      ["rest_edit_ci_workflow", { body: { repoUrl: "example" }, query: { page: 2 } }],
+      [
+        "rest_set_billing_overage_preference",
+        { body: { overagePreference: "extraUsage", unknown: true } },
+      ],
+      ["rest_update_computer", { computerId: "c-1", body: { name: "mine" }, unknown: true }],
+    ] as const) {
+      const failure = expectFailure(
+        await runEffect(invokeJson(services, catalog, who, operation, args)),
+      )
+
+      expect(failure).toBeInstanceOf(InvalidInput)
+    }
+
+    expect(api.requests).toHaveLength(0)
+  })
+
   it("edits a ci workflow", async () => {
     const services = makeServices()
     const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))

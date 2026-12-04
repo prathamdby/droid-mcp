@@ -457,6 +457,22 @@ describe("entries assembly", () => {
 })
 
 describe("read operations end to end", () => {
+  it("refuses unknown daemon arguments without dispatching a request", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+
+    for (const [name, args] of [
+      ["daemon_list_opened_sessions", { unexpected: true }],
+      ["daemon_list_opened_sessions", { filter: { includeBtwForks: true, unexpected: true } }],
+      ["daemon_list_models", { unexpected: true }],
+      ["daemon_list_models", null],
+    ] as const) {
+      expect(expectFailure(await invoke(harness, name, args))._tag).toBe("InvalidInput")
+    }
+
+    expect(appRequests(daemon)).toHaveLength(0)
+  })
+
   it("executes daemon_list_opened_sessions against the fake daemon through capabilities.invoke", async () => {
     const daemon = await fakeDaemon((request) => {
       if (request.method === "daemon.list_opened_sessions") return LISTENING.list_opened
@@ -592,7 +608,6 @@ describe("fail-closed unverifiable authority", () => {
 
     const exit = await invoke(harness, "droid_load_session", {
       sessionId: "sess-1",
-      token: "tok-fixture",
     })
 
     const error = expectFailure(exit)

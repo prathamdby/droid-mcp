@@ -21,6 +21,7 @@ import {
   OperationConflict,
   PeerFailure,
   TargetUnavailable,
+  strictArgumentOptions,
 } from "../../capabilities/index.ts"
 import type {
   BoundOperation,
@@ -282,7 +283,7 @@ const checkedDecode =
 
     if (problem !== undefined) return Effect.fail(new InvalidInput({ message: problem }))
 
-    const decoded = Schema.decodeUnknownOption(schema)(input)
+    const decoded = Schema.decodeUnknownOption(schema, strictArgumentOptions)(input)
 
     if (!Option.isSome(decoded)) return Effect.fail(new InvalidInput({ message: why }))
 
@@ -441,6 +442,7 @@ const OK_PROTECTION = protection(["ok"])
 const schemaOf = (properties: { readonly [key: string]: Schema.Json }): JsonSchemaObject => ({
   type: "object",
   properties,
+  additionalProperties: false,
 })
 
 // ---------------------------------------------------------------------------

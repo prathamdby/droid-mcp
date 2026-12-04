@@ -8,6 +8,7 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
@@ -63,16 +64,14 @@ const GracePeriodMinutes = Schema.Int.check(Schema.isBetween({ minimum: 0, maxim
 export const serviceAccountBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const listServiceAccounts: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listServiceAccounts: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_list_service_accounts",
     description: "List the organization's service accounts.",
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => accountsTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_service_accounts", {

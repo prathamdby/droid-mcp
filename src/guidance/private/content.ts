@@ -62,7 +62,7 @@ Context writes, read [delegation](references/delegation.md) before acting.
 
 1. \`session_create\` with absolute existing \`cwd\`, explicit \`autonomyLevel\`
    (\`off|low|medium|high\`, within \`maxAutonomy\`), and optional \`modelId\`,
-   \`reasoningEffort\`, \`restrictToolIds\`, or \`disabledToolIds\`. Set \`worktree\`
+   \`reasoningEffort\` or \`disabledToolIds\`. Set \`worktree\`
    to run in a separate git checkout; \`worktreeLifecycle: "persistent"\` keeps
    it after close. Retain \`sessionId\`.
 2. \`session_stream\` sends \`prompt\`. \`delivery: "detach"\` returns a

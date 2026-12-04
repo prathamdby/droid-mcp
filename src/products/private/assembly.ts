@@ -258,6 +258,12 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
           roster,
           profile: options.profile ?? "compact",
           serverName: options.serverName ?? "droid-mcp",
+          unservedHints: {
+            droid_list_skills: ["session_list_skills", "daemon_list_skills"],
+            droid_list_tools: ["session_list_tools"],
+            droid_list_mcp_tools: ["session_list_mcp_tools", "daemon_list_mcp_tools"],
+            droid_list_mcp_registry: ["daemon_list_mcp_registry"],
+          },
         })
 
         return { view, roster, callers, capabilities, sessions, guidance, presentation }

@@ -8,12 +8,12 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { argumentJsonSchema, decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
   checkedDecode,
   destructiveAnnotations,
-  discoverySchema,
   hostedOperation,
   jsonOutcome,
   hostedTransport,
@@ -109,8 +109,6 @@ const sourceIdProblem = (source: Schema.Json | undefined): string | undefined =>
 /** Builds the computer operation binding thunks against one validated installation. */
 export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
-
-  type EmptyInput = Readonly<Record<string, never>>
 
   interface ListComputersInput {
     readonly hostId?: string
@@ -548,14 +546,14 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
       }),
   })
 
-  const listComputerProviders: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listComputerProviders: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_list_computer_providers",
     description: "List the computer providers this account can create computers on.",
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => computersTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_computer_providers", {
@@ -697,7 +695,7 @@ export const computerBinders = (ctx: OperationContext): ReadonlyArray<BindOperat
         "Start a file upload to a cloud computer. Returns a `transferId`, an `uploadUrl`, and " +
         "`uploadFormFields`; this tool never fetches the URL. Upload the bytes there yourself, " +
         "then call rest_complete_computer_file_upload.",
-      inputSchema: discoverySchema(createFileUploadSchema),
+      inputSchema: argumentJsonSchema(createFileUploadSchema),
       annotations: writeAnnotations,
       effect: "write",
       replay: "no_retry",

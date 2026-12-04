@@ -137,19 +137,13 @@ const translateLinkFailure = (failure: LinkFailure): OperationFailure =>
   )
 
 // ---------------------------------------------------------------------------
-// Input decoding: exactly the reviewed params schema; absent input decodes
-// as the empty object when the schema admits it
+// Input decoding: exactly the reviewed params schema
 // ---------------------------------------------------------------------------
 
 const decodeParams =
   (method: string, binding: Binding<Schema.Json, Schema.Json>) =>
   (input: Schema.Json): Effect.Effect<Readonly<Record<string, Schema.Json>>, InvalidInput> => {
-    // An absent argument object — undefined at the boundary or JSON null —
-    // means "no fields"; anything else is validated strictly, so malformed
-    // input never silently becomes an empty request.
-    const effective = input === undefined || input === null ? {} : input
-
-    const decoded = Option.getOrUndefined(binding.decodeParams(effective))
+    const decoded = Option.getOrUndefined(binding.decodeParams(input))
 
     if (decoded === undefined) {
       return Effect.fail(

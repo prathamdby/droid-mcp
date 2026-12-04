@@ -42,7 +42,12 @@ import * as Schema from "effect/Schema"
 
 import { Artifacts, Delivery, parseArtifactRef } from "../artifacts/index.ts"
 import type { ArtifactRef } from "../artifacts/index.ts"
-import { Capabilities, OPERATION_FAMILIES } from "../capabilities/index.ts"
+import {
+  Capabilities,
+  OPERATION_FAMILIES,
+  argumentJsonSchema,
+  strictArgumentOptions,
+} from "../capabilities/index.ts"
 import type {
   BoundOperation,
   Catalog,
@@ -97,6 +102,10 @@ export const MIN_MAX_INLINE_BYTES = 1_024
 export const MAX_MAX_INLINE_BYTES = 262_144
 
 const SUMMARY_CHARS = 140
+const UNKNOWN_NAME_CHARS = 120
+
+const shortName = (name: string): string =>
+  name.length > UNKNOWN_NAME_CHARS ? name.slice(0, UNKNOWN_NAME_CHARS - 1) + "…" : name
 
 // ---------------------------------------------------------------------------
 // Roster and view assembly
@@ -266,7 +275,9 @@ export const createView = (options: ViewOptions): View => {
 
   if (options.unservedHints !== undefined) {
     for (const [name, replacements] of Object.entries(options.unservedHints)) {
-      unserved.set(name, replacements)
+      const served = replacements.filter((replacement) => installed.has(replacement))
+
+      unserved.set(name, served)
     }
   }
 
@@ -362,6 +373,10 @@ export type DiscoveryPage = Data.TaggedEnum<{
   readonly Describe: {
     readonly entries: ReadonlyArray<DiscoveryDetail>
     readonly unknown: ReadonlyArray<string>
+    readonly replacements: ReadonlyArray<{
+      readonly name: string
+      readonly use: ReadonlyArray<string>
+    }>
   }
 }>
 
@@ -540,54 +555,73 @@ interface DispatchToolMeta {
   readonly inputSchema: { readonly [key: string]: Schema.Json }
 }
 
-const searchSchema = {
-  type: "object",
-  properties: {
-    query: { type: "string" },
-    family: { type: "string", enum: [...OPERATION_FAMILIES] },
-    readOnly: { type: "boolean" },
-    limit: { type: "integer", minimum: 1, maximum: SEARCH_LIMIT_MAX },
-    offset: { type: "integer", minimum: 0 },
-  },
-} satisfies { readonly [key: string]: Schema.Json }
+const maxBytes = Schema.optionalKey(
+  Schema.Int.check(
+    Schema.isBetween({ minimum: MIN_MAX_INLINE_BYTES, maximum: MAX_MAX_INLINE_BYTES }),
+  ),
+)
 
-const describeSchema = {
-  type: "object",
-  properties: { names: { type: "array", items: { type: "string" } } },
-  required: ["names"],
-} satisfies { readonly [key: string]: Schema.Json }
+const offset = Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)))
 
-const callSchema = {
-  type: "object",
-  properties: {
-    name: { type: "string" },
-    arguments: { type: "object" },
-    select: { type: "string" },
-    maxBytes: { type: "integer" },
-  },
-  required: ["name"],
-} satisfies { readonly [key: string]: Schema.Json }
+const callFields = {
+  name: Schema.NonEmptyString,
+  arguments: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
+  select: Schema.optionalKey(Schema.String),
+}
 
-const batchSchema = {
-  type: "object",
-  properties: {
-    steps: { type: "array", items: { type: "object" } },
-    stopOnError: { type: "boolean" },
-    maxBytes: { type: "integer" },
-  },
-  required: ["steps"],
-} satisfies { readonly [key: string]: Schema.Json }
+const dispatchContract = <S extends Schema.Constraint & { readonly DecodingServices: never }>(
+  codec: S,
+) => ({
+  inputSchema: argumentJsonSchema(codec),
+  decode: Schema.decodeUnknownOption(codec, strictArgumentOptions),
+})
 
-const readSchema = {
-  type: "object",
-  properties: {
-    ref: { type: "string" },
-    offset: { type: "integer" },
-    length: { type: "integer" },
-    select: { type: "string" },
-  },
-  required: ["ref"],
-} satisfies { readonly [key: string]: Schema.Json }
+const dispatchContracts = {
+  tools_search: dispatchContract(
+    Schema.Struct({
+      query: Schema.optionalKey(Schema.String),
+      family: Schema.optionalKey(Schema.Literals(OPERATION_FAMILIES)),
+      readOnly: Schema.optionalKey(Schema.Boolean),
+      limit: Schema.optionalKey(
+        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: SEARCH_LIMIT_MAX })),
+      ),
+      offset,
+    }),
+  ),
+  tools_describe: dispatchContract(
+    Schema.Struct({
+      names: Schema.Array(Schema.NonEmptyString).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(DESCRIBE_NAMES_MAX),
+      ),
+    }),
+  ),
+  tool_call: dispatchContract(Schema.Struct({ ...callFields, maxBytes })),
+  batch: dispatchContract(
+    Schema.Struct({
+      steps: Schema.Array(
+        Schema.Struct({
+          ...callFields,
+          id: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(120))),
+        }),
+      ).check(Schema.isMinLength(1), Schema.isMaxLength(BATCH_STEPS_MAX)),
+      stopOnError: Schema.optionalKey(Schema.Boolean),
+      maxBytes,
+    }),
+  ),
+  result_read: dispatchContract(
+    Schema.Struct({
+      ref: Schema.NonEmptyString,
+      offset,
+      length: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+      select: Schema.optionalKey(Schema.String),
+    }),
+  ),
+} as const
+
+export const dispatchArgumentDecoder = <K extends keyof typeof dispatchContracts>(
+  name: K,
+): (typeof dispatchContracts)[K]["decode"] => dispatchContracts[name].decode
 
 const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
   [
@@ -595,7 +629,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
     {
       description:
         "Find operations by keyword among every installed operation. Returns names, one-line summaries and hints; call tools_describe for a schema, tool_call to run one.",
-      inputSchema: searchSchema,
+      inputSchema: dispatchContracts.tools_search.inputSchema,
     },
   ],
   [
@@ -603,7 +637,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
     {
       description:
         "Full description, input schema and hints for up to 20 operations, before calling them with tool_call or batch.",
-      inputSchema: describeSchema,
+      inputSchema: dispatchContracts.tools_describe.inputSchema,
     },
   ],
   [
@@ -611,7 +645,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
     {
       description:
         "Run one operation by name with its arguments, exactly as its own tool would run in the full profile: same validation, autonomy cap and failure { code, message }. Returns the result, or a preview and ref for result_read when the result exceeds maxBytes. An invalid_select completion includes a ref to the finished result; do not repeat the operation.",
-      inputSchema: callSchema,
+      inputSchema: dispatchContracts.tool_call.inputSchema,
     },
   ],
   [
@@ -619,7 +653,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
     {
       description:
         'Run up to 20 operations in order in one call. An argument value { "$from": "<step id>", "path": "<JSON Pointer>" } is replaced by that part of an earlier step\'s full result, so intermediate results never need to come back. Stops at the first failure unless stopOnError is false. Not a transaction: completed steps stay done.',
-      inputSchema: batchSchema,
+      inputSchema: dispatchContracts.batch.inputSchema,
     },
   ],
   [
@@ -627,7 +661,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
     {
       description:
         "Read a stored result from tool_call or batch: a byte range of its JSON text from offset, or the part a select pointer names. Offsets must be UTF-8 character boundaries. Refs expire after idle time.",
-      inputSchema: readSchema,
+      inputSchema: dispatchContracts.result_read.inputSchema,
     },
   ],
 ]
@@ -774,9 +808,17 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
       const unknownMessage = (body: ViewBody, name: string): string => {
         const hint = body.unserved.get(name)
 
-        return hint === undefined
-          ? "no operation named " + name + "; find one with tools_search"
-          : name + " is not served; use " + hint.join(" or ")
+        if (hint !== undefined) {
+          return (
+            shortName(name) +
+            " is no longer served; " +
+            (hint.length === 0 ? "no replacement is installed" : "use " + hint.join(" or "))
+          )
+        }
+
+        const next = body.advertisedNames.includes("tools_search") ? "tools_search" : "tools/list"
+
+        return "no operation named " + shortName(name) + "; find one with " + next
       }
 
       /**
@@ -1037,12 +1079,22 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             const entries: Array<DiscoveryDetail> = []
             const unknown: Array<string> = []
 
+            const replacements: Array<{
+              readonly name: string
+              readonly use: ReadonlyArray<string>
+            }> = []
+
             for (const requested of query.names) {
               const canonical = resolveName(body, requested)
               const snapshot = body.index.get(canonical)
 
               if (snapshot === undefined) {
-                unknown.push(requested)
+                const name = shortName(requested)
+                const hint = body.unserved.get(requested)
+
+                unknown.push(name)
+
+                if (hint !== undefined) replacements.push({ name, use: hint })
 
                 continue
               }
@@ -1061,7 +1113,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
               })
             }
 
-            return Effect.succeed(DiscoveryPage.Describe({ entries, unknown }))
+            return Effect.succeed(DiscoveryPage.Describe({ entries, unknown, replacements }))
           }
 
           const limit = clampLimit(query.limit, SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX)
@@ -1134,12 +1186,13 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
               new CallFailure({
                 code: "unknown_operation",
                 message: unknownMessage(body, request.name),
-                operation: request.name,
+                operation: shortName(request.name),
               }),
             )
           }
 
-          const outcome = yield* runOperation(view, who, request.name, request.arguments ?? {})
+          const args = request.arguments === undefined ? {} : request.arguments
+          const outcome = yield* runOperation(view, who, request.name, args)
 
           if (!outcome.ok) {
             return yield* Effect.fail(
@@ -1216,7 +1269,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             const id = ids[index] ?? String(index)
 
             if (stopped) {
-              steps.push({ id, name: step.name, status: "skipped" })
+              steps.push({ id, name: shortName(step.name), status: "skipped" })
 
               continue
             }
@@ -1224,7 +1277,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             if (!isKnown(view, step.name)) {
               steps.push({
                 id,
-                name: step.name,
+                name: shortName(step.name),
                 status: "failed",
                 failure: {
                   code: "unknown_operation",
@@ -1238,7 +1291,11 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             }
 
             const report = yield* Effect.gen(function* () {
-              const args = yield* resolveArgs(who, step.arguments ?? {}, results)
+              const args = yield* resolveArgs(
+                who,
+                step.arguments === undefined ? {} : step.arguments,
+                results,
+              )
 
               const outcome = yield* runOperation(view, who, step.name, args)
 

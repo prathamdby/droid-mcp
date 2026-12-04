@@ -21,6 +21,7 @@ import {
   OperationDenied,
   PeerFailure,
   TargetUnavailable,
+  strictArgumentOptions,
 } from "../../capabilities/index.ts"
 import type {
   BoundOperation,
@@ -42,7 +43,7 @@ import {
   scrubText,
 } from "./http.ts"
 import type { FetchLike, HostedHttpRequest, HostedTransport, SendFailure } from "./http.ts"
-import { encodePathSegment, isJsonObject, JsonBody, unicodeProblem } from "./wire.ts"
+import { encodePathSegment, isJsonObject, unicodeProblem } from "./wire.ts"
 
 // ---------------------------------------------------------------------------
 // Installation view the operations close over
@@ -324,7 +325,7 @@ export const checkedDecode =
 
     if (problem !== undefined) return Effect.fail(new InvalidInput({ message: problem }))
 
-    const decoded = Schema.decodeUnknownOption(schema)(input)
+    const decoded = Schema.decodeUnknownOption(schema, strictArgumentOptions)(input)
 
     if (!Option.isSome(decoded)) return Effect.fail(new InvalidInput({ message: why }))
 
@@ -381,16 +382,8 @@ export const schemaOf = (properties: {
 }): JsonSchemaObject => ({
   type: "object",
   properties,
+  additionalProperties: false,
 })
-
-/** Publishes the same input shape used by the operation's decoder. */
-export const discoverySchema = (codec: Schema.Constraint): JsonSchemaObject => {
-  const { schema, definitions } = Schema.toJsonSchemaDocument(codec)
-
-  return Schema.decodeUnknownSync(JsonBody)(
-    Object.keys(definitions).length === 0 ? schema : { ...schema, $defs: definitions },
-  )
-}
 
 export const segment = (value: string): string | undefined => encodePathSegment(value)
 

@@ -6,6 +6,7 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
@@ -25,9 +26,7 @@ const BILLING_TARGET: TargetRef = { kind: "hosted", id: "billing" }
 export const billingBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const getBillingLimits: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getBillingLimits: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_get_billing_limits",
     description:
       "Read the subscription token rate-limit windows (`/limits`: Standard and Droid Core " +
@@ -38,7 +37,7 @@ export const billingBinders = (ctx: OperationContext): ReadonlyArray<BindOperati
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => BILLING_TARGET,
     perform: () =>
       jsonOutcome(transport, "rest_get_billing_limits", {

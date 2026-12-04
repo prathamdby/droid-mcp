@@ -6,6 +6,7 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
@@ -56,8 +57,6 @@ const Repositories = Schema.Array(JsonBody).annotate({
 /** Builds the environment operation binding thunks against one validated installation. */
 export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
-
-  type EmptyInput = Readonly<Record<string, never>>
 
   interface ListEnvironmentsInput {
     readonly serviceAccountId?: string
@@ -279,7 +278,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
       ),
   })
 
-  const ensureDefaultEnvironment: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const ensureDefaultEnvironment: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_ensure_default_environment",
     description:
       "Make sure the caller has a default Environment, creating one if needed. Safe to " +
@@ -288,7 +287,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     annotations: idempotentWriteAnnotations,
     effect: "write",
     replay: "no_retry",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => environmentsTarget,
     perform: () =>
       jsonOutcome(
@@ -335,7 +334,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
         }),
     })
 
-  const listEnvironmentSources: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listEnvironmentSources: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_list_environment_sources",
     description:
       "List the sources an Environment can be built from, and the providers that are " +
@@ -344,7 +343,7 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => environmentsTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_environment_sources", {

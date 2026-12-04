@@ -467,7 +467,7 @@ const matrixRows = (sandbox: string, spaceId: string): ReadonlyArray<MatrixRow> 
   {
     label: "unverifiable-droid-load",
     id: "droid_load_session",
-    input: fixed({ sessionId: "sess-1", token: "tok-fixture" }),
+    input: fixed({ sessionId: "sess-1" }),
   },
 
   // Allowed writes and reads across every provider family. Create-style

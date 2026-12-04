@@ -1065,7 +1065,7 @@ describe("httpServer", () => {
               { id: "budget-first", name: "skill_read" },
               { id: "budget-second", name: "skill_read" },
             ],
-            maxBytes: 1,
+            maxBytes: 1_024,
           }),
         ),
       )
@@ -1329,6 +1329,130 @@ describe("httpServer", () => {
       await server.close()
     }
   })
+
+  it("rejects stale and unknown local arguments without spawning a Droid child", async () => {
+    const pidfile = join(sandbox, "droid.pid")
+
+    const server = await httpServer({
+      ...localOptions(),
+      droidEnv: { FAKE_DROID_PIDFILE: pidfile },
+      authTokens: [ALICE],
+      includeDaemon: false,
+    })
+
+    try {
+      const request = httpClient(server, ALICE)
+
+      expect(toolFailure(await call(request, "server_info", { unexpected: true })).code).toBe(
+        "invalid_arguments",
+      )
+      expect(toolFailure(await call(request, "skill_read", { unexpected: true })).code).toBe(
+        "invalid_arguments",
+      )
+      expect(toolFailure(await call(request, "session_list", { unexpected: true })).code).toBe(
+        "invalid_arguments",
+      )
+      toolValue(await call(request, "skill_read"))
+
+      const stale = { cwd: sandbox, autonomyLevel: "off", restrictToolIds: [] }
+
+      expect(toolFailure(await call(request, "session_create", stale)).code).toBe(
+        "invalid_arguments",
+      )
+      expect(
+        toolFailure(
+          await call(request, "tool_call", {
+            name: "session_run",
+            arguments: { ...stale, prompt: "Do not start" },
+          }),
+        ).code,
+      ).toBe("invalid_arguments")
+      expect(
+        toolFailure(
+          await call(request, "batch", {
+            steps: [
+              { name: "session_create", arguments: { cwd: sandbox, autonomyLevel: "off" } },
+              { name: "session_list", mispelled: true },
+            ],
+          }),
+        ).code,
+      ).toBe("invalid_arguments")
+
+      expect(existsSync(pidfile)).toBe(false)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it.each(["compact", "full"] as const)(
+    "reports only installed rename targets in %s",
+    async (profile) => {
+      const socketPath = join(sandbox, "rename-hints.sock")
+      const daemon = await startFakeDaemon(socketPath, {})
+
+      const server = await httpServer({
+        authTokens: [ALICE],
+        profile,
+        daemonEndpoint: { socketPath },
+        daemonAuth: { apiKey: "rename-fixture" },
+        daemonServedMethods: new Set(["daemon.list_skills", "daemon.list_mcp_registry"]),
+      })
+
+      try {
+        const request = httpClient(server, ALICE)
+
+        const removed = [
+          { name: "droid_list_skills", use: ["daemon_list_skills"] },
+          { name: "droid_list_tools", use: [] },
+          { name: "droid_list_mcp_tools", use: [] },
+          { name: "droid_list_mcp_registry", use: ["daemon_list_mcp_registry"] },
+        ]
+
+        for (const { name, use } of removed) {
+          const expected =
+            use.length > 0
+              ? `${name} is no longer served; use ${use.join(" or ")}`
+              : `${name} is no longer served; no replacement is installed`
+
+          const direct = await call(request, name)
+
+          expect(direct.error?.data).toMatchObject({ code: "unknown_operation", message: expected })
+
+          if (profile === "compact") {
+            expect(toolFailure(await call(request, "tool_call", { name }))).toMatchObject({
+              code: "unknown_operation",
+              message: expected,
+            })
+            expect(toolValue(await call(request, "batch", { steps: [{ name }] }))).toMatchObject({
+              steps: [{ error: { code: "unknown_operation", message: expected } }],
+            })
+          }
+        }
+
+        if (profile === "compact") {
+          const names = removed.map(({ name }) => name)
+
+          expect(toolValue(await call(request, "tools_describe", { names }))).toMatchObject({
+            tools: [],
+            unknown: names,
+            replacements: removed,
+          })
+        }
+
+        const huge = "x".repeat(5_000)
+        const generic = failureBody((await call(request, huge)).error?.data)
+        const skill = failureBody((await request("skills/get", { uri: huge })).error?.data)
+
+        expect(generic.message.length).toBeLessThan(180)
+        expect(generic.message).toContain("…")
+        expect(generic.message.includes("tools_search")).toBe(profile === "compact")
+        expect(skill.message.length).toBeLessThan(180)
+      } finally {
+        await server.close()
+        await daemon.close()
+      }
+    },
+  )
 })
 
 describe("doctor", () => {

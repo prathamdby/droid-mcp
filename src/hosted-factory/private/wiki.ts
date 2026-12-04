@@ -6,12 +6,12 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { argumentJsonSchema, decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
   checkedDecode,
   destructiveAnnotations,
-  discoverySchema,
   hostedOperation,
   jsonOrBinaryOutcome,
   jsonOutcome,
@@ -93,16 +93,14 @@ const RepoUrl = Schema.NonEmptyString.annotate({
 export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const listWikiRuns: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listWikiRuns: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_list_wiki_runs",
     description: "List the latest wiki generation runs of the organization." + UNVERIFIED,
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: decodeEmptyArguments,
     target: () => wikiTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_wiki_runs", {
@@ -269,7 +267,7 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
     id: "rest_search_wiki_run",
     description:
       "Search the generated pages of a wiki run; pass the search terms in `query.q`." + UNVERIFIED,
-    inputSchema: discoverySchema(searchWikiRunSchema),
+    inputSchema: argumentJsonSchema(searchWikiRunSchema),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",

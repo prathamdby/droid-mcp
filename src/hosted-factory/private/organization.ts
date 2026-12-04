@@ -7,6 +7,7 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
+import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
@@ -60,10 +61,6 @@ const SecretDeletes = Schema.Array(Schema.NonEmptyString).annotate({
 /** Builds the organization operation binding thunks against one validated installation. */
 export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
-
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const emptyDecode = checkedDecode(Schema.Struct({}), "arguments must be an empty object")
 
   interface PageInput {
     readonly limit?: number
@@ -176,14 +173,14 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
       ),
   })
 
-  const getOrganizationGlobalLimit: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationGlobalLimit: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_get_organization_global_limit",
     description: "Read the global per-user credits limit of the organization.",
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: decodeEmptyArguments,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_global_limit", {
@@ -223,14 +220,14 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
         }),
     })
 
-  const getOrganizationGroupLimits: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationGroupLimits: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_get_organization_group_limits",
     description: "Read the per-member credits limits mapped to directory groups.",
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: decodeEmptyArguments,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_group_limits", {
@@ -282,14 +279,14 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
         }),
     })
 
-  const getOrganizationUserLimits: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationUserLimits: Definition<void, HostedOutcome> = hostedOperation(ctx, {
     id: "rest_get_organization_user_limits",
     description: "Read the global limit and the individual credits limit overrides.",
     inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: decodeEmptyArguments,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_user_limits", {
@@ -342,27 +339,24 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
     },
   )
 
-  const listOrganizationComputerSecrets: Definition<EmptyInput, HostedOutcome> = hostedOperation(
-    ctx,
-    {
-      id: "rest_list_organization_computer_secrets",
-      description:
-        "List the names of the secrets injected into the organization's computers; values " +
-        "are never returned.",
-      inputSchema: schemaOf({}),
-      annotations: readOnlyAnnotations,
-      effect: "read",
-      replay: "safe_read",
-      decode: emptyDecode,
-      target: () => organizationTarget,
-      perform: () =>
-        jsonOutcome(transport, "rest_list_organization_computer_secrets", {
-          method: "GET",
-          path: ORGANIZATION + "/computer-secrets",
-          query: [],
-        }),
-    },
-  )
+  const listOrganizationComputerSecrets: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+    id: "rest_list_organization_computer_secrets",
+    description:
+      "List the names of the secrets injected into the organization's computers; values " +
+      "are never returned.",
+    inputSchema: schemaOf({}),
+    annotations: readOnlyAnnotations,
+    effect: "read",
+    replay: "safe_read",
+    decode: decodeEmptyArguments,
+    target: () => organizationTarget,
+    perform: () =>
+      jsonOutcome(transport, "rest_list_organization_computer_secrets", {
+        method: "GET",
+        path: ORGANIZATION + "/computer-secrets",
+        query: [],
+      }),
+  })
 
   interface UpdateSecretsInput {
     readonly body: {

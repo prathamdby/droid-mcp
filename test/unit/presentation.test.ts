@@ -743,7 +743,7 @@ describe("call", () => {
     const unservedFailure = expectFailure(unserved)
 
     if (unservedFailure instanceof CallFailure) {
-      expect(unservedFailure.message).toContain("not served")
+      expect(unservedFailure.message).toContain("no longer served")
       expect(unservedFailure.message).toContain("daemon_initialize")
     } else {
       throw new Error("expected CallFailure")

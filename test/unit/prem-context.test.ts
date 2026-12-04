@@ -1204,6 +1204,23 @@ describe("prem-context", () => {
   })
 
   describe("input validation", () => {
+    it("refuses unknown control keys before a Context request", async () => {
+      const harness = await makeHarness(api)
+      const before = api.requests.length
+
+      for (const [operation, args] of [
+        ["context_list_spaces", { unexpected: true }],
+        [
+          "context_create_document",
+          { spaceId: contextUuid(1), path: "a.md", body: "x", unexpected: true },
+        ],
+      ] as const) {
+        expect(expectFailure(await invoke(harness, operation, args))._tag).toBe("InvalidInput")
+      }
+
+      expect(api.requests).toHaveLength(before)
+    })
+
     it("rejects path traversal and malformed ids with InvalidInput before any request", async () => {
       const harness = await makeHarness(api)
       const before = api.requests.length

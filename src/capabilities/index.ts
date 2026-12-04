@@ -42,6 +42,7 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Match from "effect/Match"
 import * as Option from "effect/Option"
+import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 
 import { Authority, Evidence } from "../authority/index.ts"
@@ -62,6 +63,22 @@ import type { GuidanceRequired, Prerequisite } from "../guidance/index.ts"
 
 export type OperationId = string
 
+export const strictArgumentOptions = { onExcessProperty: "error" } as const
+
+/** Operation arguments are JSON objects, not arbitrary JSON values. */
+export const isArgumentObject = (
+  value: Schema.Json,
+): value is Readonly<Record<string, Schema.Json>> => {
+  if (!Predicate.isObject(value) || Array.isArray(value)) return false
+
+  const prototype: unknown = Object.getPrototypeOf(value)
+
+  return prototype === Object.prototype || prototype === null
+}
+
+/** Effect's zero-field Struct does not check excess properties. */
+const EmptyArguments = Schema.Record(Schema.String, Schema.Never)
+
 /** The complete runtime vocabulary of operation families. */
 export const OPERATION_FAMILIES = [
   "server",
@@ -78,6 +95,17 @@ export type OperationFamily = (typeof OPERATION_FAMILIES)[number]
 export type ReplayPolicy = "safe_read" | "no_retry"
 
 export type JsonSchemaObject = { readonly [key: string]: Schema.Json }
+
+const readJsonObject = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))
+
+/** Advertise the same closed structs and open maps as the argument decoder. */
+export const argumentJsonSchema = (codec: Schema.Constraint): JsonSchemaObject => {
+  const { schema, definitions } = Schema.toJsonSchemaDocument(codec, strictArgumentOptions)
+
+  return readJsonObject(
+    Object.keys(definitions).length === 0 ? schema : { ...schema, $defs: definitions },
+  )
+}
 
 /**
  * Presentation hints a client may use to render affordances. They are never
@@ -133,6 +161,14 @@ export class InvalidInput extends Schema.TaggedError<InvalidInput>()("InvalidInp
   message: Schema.String,
   detail: Schema.optional(Schema.String),
 }) {}
+
+const readEmptyArguments = Schema.decodeUnknownEffect(EmptyArguments)
+
+export const decodeEmptyArguments = (input: Schema.Json): Effect.Effect<void, InvalidInput> =>
+  readEmptyArguments(input).pipe(
+    Effect.asVoid,
+    Effect.mapError(() => new InvalidInput({ message: "arguments must be an empty object" })),
+  )
 
 export class PeerFailure extends Schema.TaggedError<PeerFailure>()("PeerFailure", {
   code: Schema.String,
@@ -952,6 +988,10 @@ export const capabilitiesLayer: Layer.Layer<
             })
 
           // Decode first: malformed input fails before every other gate.
+          if (!isArgumentObject(input)) {
+            return yield* new InvalidInput({ message: "arguments must be a plain object" })
+          }
+
           const decoded = yield* scrubbed(definition.decode(input))
 
           if (definition.facts.prerequisite !== undefined) {
