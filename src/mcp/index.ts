@@ -34,7 +34,6 @@
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Filter from "effect/Filter"
 import * as Layer from "effect/Layer"
 import * as Match from "effect/Match"
 import * as Option from "effect/Option"
@@ -46,10 +45,11 @@ import type { Caller, Conversation } from "../caller/index.ts"
 import { sameCaller } from "../caller/index.ts"
 import { CURRENT_GUIDE_EDITION, Guidance } from "../guidance/index.ts"
 import type { GuideText } from "../guidance/index.ts"
-import { Presented, Presentation } from "../presentation/index.ts"
-import type { BatchStepRequest, View } from "../presentation/index.ts"
+import { Presented, Presentation, dispatchArgumentDecoder } from "../presentation/index.ts"
+import type { View } from "../presentation/index.ts"
 import { Sessions } from "../sessions/index.ts"
-import type { SessionChange, SessionSummary } from "../sessions/index.ts"
+import { SessionChange } from "../sessions/index.ts"
+import type { SessionSummary } from "../sessions/index.ts"
 import {
   cursorOfPayload,
   elicitFor,
@@ -58,17 +58,8 @@ import {
   sessionIdOfPayload,
   statusOfPayload,
 } from "./private/forms.ts"
-import { KNOWN_METHODS, recordOf, stringField } from "./private/frames.ts"
-import {
-  isJsonObject,
-  readBatchArguments,
-  readNamesList,
-  readOptionalNumber,
-  readOptionalString,
-  readSearchArguments,
-  readToolCallParams,
-  readStreamDelivery,
-} from "./private/payloads.ts"
+import { KNOWN_METHODS, stringField } from "./private/frames.ts"
+import { isJsonObject, readToolCallParams, readStreamDelivery } from "./private/payloads.ts"
 import {
   parseCursor,
   parseResourceUri,
@@ -107,6 +98,7 @@ import {
   renderToolFailure,
   renderToolsList,
   renderToolSuccess,
+  renderToolResult,
   SESSIONS_URI,
   sessionUriOf,
 } from "./private/wire.ts"
@@ -138,6 +130,7 @@ export type {
 
 export interface McpEndpoint {
   readonly receive: (frame: McpFrame) => Effect.Effect<McpReply, InvalidFrame | EndpointClosed>
+  readonly isSubscribed: (uri: string) => boolean
   readonly notifications: () => Stream.Stream<McpNotification, EndpointClosed>
   readonly close: () => Effect.Effect<void>
 }
@@ -208,29 +201,11 @@ type EventsBodyWire = {
 }
 
 type CallRequestWire = {
+  readonly source?: "direct" | "tool_call"
   name: string
   arguments: Schema.Json
   select?: string
   maxBytes?: number
-}
-
-type BatchStepWireInput = {
-  id?: string
-  name: string
-  arguments?: Schema.Json
-  select?: string
-}
-
-type BatchRequestWire = {
-  steps: ReadonlyArray<BatchStepRequest>
-  stopOnError: boolean
-  maxBytes?: number
-}
-
-type ResultRangeWire = {
-  offset?: number
-  length?: number
-  select?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +263,9 @@ export const mcpLayer = (
            */
           const subscriptionsSupported = peer.supportsSubscriptions ?? false
 
+          const subscriptions = new Set<string>()
+          const isSubscribed = (uri: string) => !closed && subscriptions.has(uri)
+
           const closeSignal = yield* Deferred.make<void>()
 
           /**
@@ -296,15 +274,8 @@ export const mcpLayer = (
            * `acknowledge` records the receipt in this exact conversation.
            */
           const acknowledgeRoot = (doc: GuideText): Effect.Effect<void> =>
-            Effect.gen(function* () {
-              const proof = yield* Effect.result(guidance.confirmRootDelivery(doc))
+            Effect.ignore(guidance.recordDelivery(scope, doc))
 
-              if (Result.isFailure(proof)) return
-
-              yield* Effect.result(guidance.acknowledge(scope, proof.success))
-            })
-
-          /** Fetches the root document and acknowledges it once delivered. */
           const deliverRootDocument = (): Effect.Effect<GuideText | undefined> =>
             Effect.gen(function* () {
               const doc = yield* Effect.result(guidance.document(CURRENT_GUIDE_EDITION, "SKILL.md"))
@@ -330,7 +301,11 @@ export const mcpLayer = (
               const doc = yield* Effect.result(guidance.document(CURRENT_GUIDE_EDITION, part))
 
               if (Result.isFailure(doc)) {
-                return failureReply(id, "resource_not_found", "no resource at " + uri)
+                return failureReply(
+                  id,
+                  "resource_not_found",
+                  "no resource at that URI; use resources/list",
+                )
               }
 
               // Acknowledge ONLY with the content in hand and ONLY for the
@@ -346,11 +321,12 @@ export const mcpLayer = (
               }
             })
 
-          const sessionNotFound = (id: FrameId, uri: string, sessionId: string): McpReply => ({
-            kind: "result",
-            id,
-            result: jsonContent({ uri, error: "session_not_found", sessionId }, uri),
-          })
+          const sessionNotFound = (id: FrameId): McpReply =>
+            failureReply(
+              id,
+              "session_not_found",
+              "session is unavailable; use resources/list or session_list",
+            )
 
           const readSessionsList = (id: FrameId): Effect.Effect<McpReply> =>
             Effect.gen(function* () {
@@ -378,13 +354,13 @@ export const mcpLayer = (
 
               if (Result.isFailure(resolved)) {
                 // Foreign and missing sessions are deliberately identical.
-                return sessionNotFound(id, uri, sessionId)
+                return sessionNotFound(id)
               }
 
               const summary = yield* Effect.result(resolved.success.summary())
 
               if (Result.isFailure(summary)) {
-                return sessionNotFound(id, uri, sessionId)
+                return sessionNotFound(id)
               }
 
               return {
@@ -414,11 +390,7 @@ export const mcpLayer = (
               const resolved = yield* Effect.result(sessions.resolveId(caller, sessionId, "read"))
 
               if (Result.isFailure(resolved)) {
-                return {
-                  kind: "result" as const,
-                  id,
-                  result: jsonContent({ error: "session_not_found", sessionId }, uri),
-                }
+                return sessionNotFound(id)
               }
 
               const page = yield* Effect.result(resolved.success.observeAtOffset(cursor, 0))
@@ -478,7 +450,13 @@ export const mcpLayer = (
                 readSessionEvents(id, variant.sessionId, variant.cursorText),
               ),
               Match.orElse(() =>
-                Effect.succeed(failureReply(id, "resource_not_found", "no resource at " + uri)),
+                Effect.succeed(
+                  failureReply(
+                    id,
+                    "resource_not_found",
+                    "no resource at that URI; use resources/list",
+                  ),
+                ),
               ),
             )
           }
@@ -558,7 +536,11 @@ export const mcpLayer = (
             unknownOperationChannel: "protocol" | "tool",
           ): Effect.Effect<McpReply> =>
             Effect.gen(function* () {
-              const request: CallRequestWire = { name, arguments: args }
+              const request: CallRequestWire = {
+                name,
+                arguments: args,
+                source: unknownOperationChannel === "protocol" ? "direct" : "tool_call",
+              }
 
               if (select !== undefined) request.select = select
 
@@ -684,9 +666,9 @@ export const mcpLayer = (
           ): Effect.Effect<McpReply> => {
             if (name === "tools_search") {
               return Effect.gen(function* () {
-                const query = readSearchArguments(args)
+                const query = dispatchArgumentDecoder(name)(args)
 
-                if (query === undefined) {
+                if (Option.isNone(query)) {
                   return renderToolFailure(
                     id,
                     "invalid_arguments",
@@ -694,7 +676,7 @@ export const mcpLayer = (
                   )
                 }
 
-                const page = yield* Effect.result(presentation.describe(view, who, query))
+                const page = yield* Effect.result(presentation.describe(view, who, query.value))
 
                 if (Result.isFailure(page)) {
                   return renderToolFailure(id, "internal_error", "discovery failed")
@@ -706,9 +688,17 @@ export const mcpLayer = (
 
             if (name === "tools_describe") {
               return Effect.gen(function* () {
-                const page = yield* Effect.result(
-                  presentation.describe(view, who, { names: readNamesList(args) }),
-                )
+                const query = dispatchArgumentDecoder(name)(args)
+
+                if (Option.isNone(query)) {
+                  return renderToolFailure(
+                    id,
+                    "invalid_arguments",
+                    "tools_describe needs 1 to 20 names",
+                  )
+                }
+
+                const page = yield* Effect.result(presentation.describe(view, who, query.value))
 
                 if (Result.isFailure(page)) {
                   return renderToolFailure(id, "invalid_arguments", "describe needs 1 to 20 names")
@@ -719,93 +709,76 @@ export const mcpLayer = (
             }
 
             if (name === "tool_call") {
-              const innerName = stringField(args, "name")
+              const decoded = dispatchArgumentDecoder(name)(args)
 
-              if (innerName === undefined) {
+              if (Option.isNone(decoded)) {
                 return Effect.succeed(
-                  renderToolFailure(id, "invalid_arguments", "tool_call needs a name"),
+                  renderToolFailure(
+                    id,
+                    "invalid_arguments",
+                    "tool_call needs a non-empty name, an optional arguments object and valid options",
+                  ),
                 )
               }
 
-              const inner = recordOf(args)
+              const call = decoded.value
 
               return runCall(
                 id,
-                innerName,
-                inner === undefined ? {} : (inner.arguments ?? {}),
-                stringField(args, "select"),
-                inner === undefined ? undefined : readOptionalNumber(inner, "maxBytes"),
-                innerName.startsWith("session_"),
+                call.name,
+                call.arguments ?? {},
+                call.select,
+                call.maxBytes,
+                call.name.startsWith("session_"),
                 "tool",
               )
             }
 
             if (name === "batch") {
               return Effect.gen(function* () {
-                const decoded = readBatchArguments(args)
+                const decoded = dispatchArgumentDecoder(name)(args)
 
-                if (decoded === undefined) {
+                if (Option.isNone(decoded)) {
                   return renderToolFailure(
                     id,
                     "invalid_arguments",
-                    "batch needs an array of valid steps",
+                    "batch needs valid options and steps with non-empty names and optional arguments objects",
                   )
                 }
 
-                const steps: Array<BatchStepRequest> = []
-
-                for (const step of decoded.steps) {
-                  const wire: BatchStepWireInput = { name: step.name }
-
-                  if (step.id !== undefined) wire.id = step.id
-
-                  if (step.stepArguments !== undefined) wire.arguments = step.stepArguments
-
-                  if (step.select !== undefined) wire.select = step.select
-
-                  steps.push(wire)
-                }
-
-                const batchRequest: BatchRequestWire = {
-                  steps,
-                  stopOnError: decoded.stopOnError,
-                }
-
-                if (decoded.maxBytes !== undefined) batchRequest.maxBytes = decoded.maxBytes
-
-                const report = yield* Effect.result(presentation.batch(view, who, batchRequest))
+                const report = yield* Effect.result(presentation.batch(view, who, decoded.value))
 
                 if (Result.isFailure(report)) {
                   return renderToolFailure(id, report.failure.code, report.failure.message)
                 }
 
-                return renderToolSuccess(id, renderBatch(report.success))
+                const incomplete = report.success.steps.some(
+                  (step) =>
+                    step.presented !== undefined &&
+                    Presented.$is("CompletedUnpresentable")(step.presented),
+                )
+
+                return renderToolResult(
+                  id,
+                  renderBatch(report.success),
+                  report.success.failed > 0 || incomplete,
+                )
               })
             }
 
             // result_read
             return Effect.gen(function* () {
-              const ref = stringField(args, "ref")
+              const decoded = dispatchArgumentDecoder("result_read")(args)
 
-              if (ref === undefined) {
-                return renderToolFailure(id, "invalid_arguments", "result_read needs a ref")
+              if (Option.isNone(decoded)) {
+                return renderToolFailure(
+                  id,
+                  "invalid_arguments",
+                  "result_read needs a non-empty ref and valid paging options",
+                )
               }
 
-              const record = recordOf(args)
-
-              const range: ResultRangeWire = {}
-
-              if (record !== undefined) {
-                const offsetValue = readOptionalNumber(record, "offset")
-                const lengthValue = readOptionalNumber(record, "length")
-                const selectValue = readOptionalString(record, "select")
-
-                if (offsetValue !== undefined) range.offset = offsetValue
-
-                if (lengthValue !== undefined) range.length = lengthValue
-
-                if (selectValue !== undefined) range.select = selectValue
-              }
+              const { ref, ...range } = decoded.value
 
               const page = yield* Effect.result(presentation.continueResult(who, ref, range))
 
@@ -839,7 +812,7 @@ export const mcpLayer = (
 
             if (isMeta) {
               // Meta-tools are reachable only when the view advertises them
-              // (compact profile); a full view never lists them.
+              // including result recovery in the full profile.
               if (!view.advertisedNames.includes(name)) {
                 return Effect.succeed(
                   failureReply(id, "unknown_tool", "no operation named " + name),
@@ -849,23 +822,7 @@ export const mcpLayer = (
               return dispatchMetaTool(id, name, args)
             }
 
-            if (name === "skill_read") {
-              return Effect.gen(function* () {
-                const doc = yield* deliverRootDocument()
-
-                if (doc === undefined) {
-                  return renderToolFailure(
-                    id,
-                    "internal_error",
-                    "the guide document is unavailable",
-                  )
-                }
-
-                return renderToolSuccess(id, { uri: SKILL_ROOT_URI, markdown: doc.content })
-              })
-            }
-
-            if (name === "session_stream") {
+            if (name === "session_stream" && view.advertisedNames.includes(name)) {
               return streamWithForms(id, args)
             }
 
@@ -956,7 +913,11 @@ export const mcpLayer = (
               const uri = stringField(params, "uri") ?? stringField(params, "name")
 
               if (uri !== SKILL_ROOT_URI) {
-                return failureReply(id, "skill_not_found", "no skill at " + String(uri))
+                return failureReply(
+                  id,
+                  "skill_not_found",
+                  "no skill at that URI; use skill://droid/SKILL.md or skills/list",
+                )
               }
 
               const doc = yield* deliverRootDocument()
@@ -1026,7 +987,11 @@ export const mcpLayer = (
 
               if (parsed === undefined) {
                 return Effect.succeed(
-                  failureReply(id, "invalid_arguments", "tools/call needs a non-empty name"),
+                  failureReply(
+                    id,
+                    "invalid_arguments",
+                    "tools/call needs a non-empty name and an optional arguments object",
+                  ),
                 )
               }
 
@@ -1052,7 +1017,7 @@ export const mcpLayer = (
             }
 
             if (method === "resources/subscribe" || method === "resources/unsubscribe") {
-              if (method === "resources/subscribe" && !subscriptionsSupported) {
+              if (!subscriptionsSupported) {
                 return Effect.succeed({
                   kind: "error" as const,
                   id,
@@ -1063,13 +1028,46 @@ export const mcpLayer = (
 
               const uri = stringField(params, "uri")
 
-              if (uri === undefined || parseResourceUri(uri).kind === "unknown") {
+              if (uri === undefined) {
                 return Effect.succeed(
-                  failureReply(id, "invalid_arguments", method + " needs a known resource uri"),
+                  failureReply(id, "invalid_arguments", method + " needs a session resource URI"),
                 )
               }
 
-              return Effect.succeed({ kind: "result" as const, id, result: {} })
+              const parsed = parseResourceUri(uri)
+
+              if (
+                parsed.kind !== "sessions-list" &&
+                (parsed.kind !== "session" || uri !== sessionUriOf(parsed.sessionId))
+              ) {
+                return Effect.succeed(
+                  failureReply(
+                    id,
+                    "invalid_arguments",
+                    "subscribe to droid://sessions or a session URI",
+                  ),
+                )
+              }
+
+              const subscribedUri = uri
+
+              return Effect.gen(function* () {
+                if (method === "resources/unsubscribe") {
+                  subscriptions.delete(subscribedUri)
+                } else {
+                  if (parsed.kind === "session") {
+                    const visible = yield* Effect.result(
+                      sessions.resolveId(caller, parsed.sessionId, "admin"),
+                    )
+
+                    if (Result.isFailure(visible)) return sessionNotFound(id)
+                  }
+
+                  subscriptions.add(subscribedUri)
+                }
+
+                return { kind: "result" as const, id, result: {} }
+              })
             }
 
             if (method === "prompts/list") {
@@ -1157,15 +1155,31 @@ export const mcpLayer = (
 
             return sessions.watchVisible(caller).pipe(
               Stream.catch(() => Stream.empty),
-              Stream.filterMap(
-                Filter.fromPredicateOption(
-                  (change: SessionChange): Option.Option<McpNotification> =>
-                    Option.some({
-                      method: "notifications/resources/updated",
-                      params: { uri: sessionUriOf(uriOfChange(change) ?? "") },
-                    }),
-                ),
-              ),
+              Stream.flatMap((change: SessionChange) => {
+                const id = uriOfChange(change)
+                const uris = id === undefined ? [SESSIONS_URI] : [SESSIONS_URI, sessionUriOf(id)]
+
+                const updates = Stream.fromIterable(
+                  uris.flatMap((uri) =>
+                    isSubscribed(uri)
+                      ? [
+                          {
+                            method: "notifications/resources/updated" as const,
+                            params: { uri },
+                          },
+                        ]
+                      : [],
+                  ),
+                )
+
+                if (id === undefined || !SessionChange.$is("Closed")(change)) return updates
+
+                const retire = Effect.sync(() => {
+                  subscriptions.delete(sessionUriOf(id))
+                })
+
+                return Stream.concat(updates, Stream.drain(Stream.fromEffect(retire)))
+              }),
               Stream.interruptWhen(Effect.asVoid(Deferred.await(closeSignal))),
               Stream.mapError(() => new EndpointClosed({ message: "endpoint is closed" })),
             )
@@ -1176,11 +1190,12 @@ export const mcpLayer = (
               if (closed) return Effect.void
 
               closed = true
+              subscriptions.clear()
 
               return Effect.asVoid(Deferred.complete(closeSignal, Effect.void))
             })
 
-          return { receive, notifications, close } satisfies McpEndpoint
+          return { receive, notifications, isSubscribed, close } satisfies McpEndpoint
         })
 
       return { bind }

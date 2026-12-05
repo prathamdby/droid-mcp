@@ -89,8 +89,3 @@ export const numberField = (params: Schema.Json, field: string): number | undefi
 
   return Predicate.isNumber(value) && Number.isFinite(value) ? value : undefined
 }
-
-/** Whether the params value is an object record. */
-export const recordOf = (
-  params: Schema.Json,
-): { readonly [key: string]: Schema.Json } | undefined => (isRecord(params) ? params : undefined)

@@ -23,7 +23,7 @@
  */
 
 import { statSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -33,9 +33,10 @@ import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 
 import type { Caller } from "../caller/index.ts"
-import { Custody, type Lease, type Lifetime } from "../custody/index.ts"
+import { Custody, DrainFailed, type Lease, type Lifetime } from "../custody/index.ts"
 import {
   createIsolatedCheckout,
+  gitLocations,
   type IsolatedResult,
   removeIsolatedCheckout,
 } from "./private/git.ts"
@@ -59,7 +60,7 @@ export interface WorkspaceLease {
 }
 
 export type WorkspaceIntent =
-  | { readonly kind: "borrowed"; readonly path: string }
+  | { readonly kind: "borrowed"; readonly path: string; readonly canonical?: boolean }
   | {
       readonly kind: "ephemeral"
       readonly repoPath: string
@@ -124,9 +125,15 @@ interface WorkspaceState {
   readonly acquiredPath: string
   readonly branch: string | undefined
   location: string
+  adopted: boolean
 }
 
 export interface WorkspacesApi {
+  readonly admitRepository: (path: string) => Effect.Effect<string, RootDenied | CheckoutFailed>
+  readonly admit: (
+    path: string,
+    options?: { readonly allowMissing?: boolean; readonly canonical?: boolean },
+  ) => Effect.Effect<string, RootDenied>
   readonly acquire: (
     caller: Caller,
     intent: WorkspaceIntent,
@@ -142,7 +149,7 @@ export interface WorkspacesApi {
     lifetime: Lifetime,
   ) => Effect.Effect<void, WorkspaceClosed>
   /** Ends the lease, joining the same single cleanup execution as scope close or drain. */
-  readonly release: (lease: WorkspaceLease) => Effect.Effect<void>
+  readonly release: (lease: WorkspaceLease) => Effect.Effect<void, DrainFailed>
 }
 
 export class Workspaces extends Context.Service<Workspaces, WorkspacesApi>()(
@@ -162,7 +169,11 @@ let nextWorkspaceSequence = 0
 const nextWorkspaceId = (): string => "workspace:" + String(++nextWorkspaceSequence)
 
 const rootDenied = (path: string): RootDenied =>
-  new RootDenied({ message: "path is outside the permitted roots", path })
+  new RootDenied({
+    message:
+      "pass a canonical absolute cwd inside an approved root or ask the operator to add --workspace-root",
+    path,
+  })
 
 const workspaceClosed = (workspaceId: string): WorkspaceClosed =>
   new WorkspaceClosed({ message: "workspace is closed", workspaceId })
@@ -222,12 +233,29 @@ export const workspacesLayer = (
        * An unresolvable path is denied as an outside path: admission never
        * creates or trusts anything it cannot canonicalize.
        */
-      const admitPath = (path: string): Effect.Effect<string, RootDenied> =>
+      const admit: WorkspacesApi["admit"] = (path, options) =>
         Effect.suspend(() => {
-          const canonical = canonicalizePath(path)
+          if (options?.canonical === true && !isAbsolute(path)) {
+            return Effect.fail(
+              new RootDenied({ message: "pass a canonical absolute workspace path", path }),
+            )
+          }
+
+          const canonical =
+            options?.allowMissing === true ? canonicalizeAncestor(path) : canonicalizePath(path)
 
           if (Option.isNone(canonical) || !insideRoots(canonical.value, roots)) {
             return Effect.fail(rootDenied(path))
+          }
+
+          if (options?.canonical === true && resolve(path) !== canonical.value) {
+            return Effect.fail(
+              new RootDenied({
+                message:
+                  "pass a canonical absolute workspace path inside an approved root or ask the operator to add --workspace-root",
+                path,
+              }),
+            )
           }
 
           return Effect.succeed(canonical.value)
@@ -239,20 +267,40 @@ export const workspacesLayer = (
        * exist yet — must resolve through its nearest existing ancestor into
        * the roots as well. Both are decided before any checkout is created.
        */
+      const admitRepository: WorkspacesApi["admitRepository"] = (path) =>
+        Effect.gen(function* () {
+          const cwd = yield* admit(path, { canonical: true })
+
+          const git = yield* gitLocations(cwd).pipe(
+            Effect.mapError(
+              () =>
+                new CheckoutFailed({
+                  message: "could not resolve the Git repository",
+                  path: cwd,
+                  reason: "not_a_repository",
+                }),
+            ),
+          )
+
+          const repoPath = yield* admit(git.root, { canonical: true })
+
+          yield* admit(git.directory, { canonical: true })
+          yield* admit(git.common, { canonical: true })
+
+          return repoPath
+        })
+
       const admitIsolated = (
         intent: Extract<WorkspaceIntent, { readonly kind: "ephemeral" | "persistent" }>,
-      ): Effect.Effect<{ readonly repoPath: string; readonly parent: string }, RootDenied> =>
+      ) =>
         Effect.gen(function* () {
-          const repoPath = yield* admitPath(intent.repoPath)
+          const cwd = intent.repoPath
+          const repoPath = yield* admitRepository(cwd)
 
-          const parentInput = intent.worktreeDir ?? join(repoPath, ".workspace-checkouts")
-          const parentCanonical = canonicalizeAncestor(parentInput)
+          const parentInput = intent.worktreeDir ?? join(cwd, ".workspace-checkouts")
+          const parent = yield* admit(parentInput, { allowMissing: true, canonical: true })
 
-          if (Option.isNone(parentCanonical) || !insideRoots(parentCanonical.value, roots)) {
-            return yield* Effect.fail(rootDenied(parentInput))
-          }
-
-          return { repoPath, parent: parentCanonical.value }
+          return { repoPath, parent }
         })
 
       const acquire: WorkspacesApi["acquire"] = (caller, intent) =>
@@ -260,7 +308,7 @@ export const workspacesLayer = (
           const callerId = String(caller.id)
 
           if (intent.kind === "borrowed") {
-            const canonical = yield* admitPath(intent.path)
+            const canonical = yield* admit(intent.path, { canonical: intent.canonical === true })
 
             const state: WorkspaceState = {
               callerId,
@@ -269,6 +317,7 @@ export const workspacesLayer = (
               acquiredPath: canonical,
               branch: undefined,
               location: canonical,
+              adopted: false,
             }
 
             const lease = yield* Effect.mapError(
@@ -322,6 +371,7 @@ export const workspacesLayer = (
             acquiredPath: outcome.path,
             branch: outcome.branch,
             location: outcome.path,
+            adopted: false,
           }
 
           const lease = yield* Effect.mapError(
@@ -336,9 +386,27 @@ export const workspacesLayer = (
                * never a removal target.
                */
               dispose: () =>
-                ephemeral
-                  ? removeIsolatedCheckout({ repoPath: admitted.repoPath, path: outcome.path })
-                  : Effect.void,
+                Effect.suspend(() =>
+                  !ephemeral && state.adopted
+                    ? Effect.void
+                    : removeIsolatedCheckout({
+                        repoPath: admitted.repoPath,
+                        path: outcome.path,
+                        rollbackBranch:
+                          !state.adopted && outcome.createdBranchCommit !== undefined
+                            ? { name: outcome.branch, commit: outcome.createdBranchCommit }
+                            : undefined,
+                      }).pipe(
+                        Effect.mapError(
+                          (failure) =>
+                            new DrainFailed({
+                              name: outcome.path,
+                              message: failure.message,
+                              reason: "worktree_cleanup_failed",
+                            }),
+                        ),
+                      ),
+                ),
             }),
             () =>
               new CheckoutFailed({
@@ -352,7 +420,7 @@ export const workspacesLayer = (
           entries.set(workspace, { state, inner: lease })
 
           return workspace
-        })
+        }).pipe(Effect.uninterruptible)
 
       const changeLocation: WorkspacesApi["changeLocation"] = (lease, location) =>
         Effect.flatMap(
@@ -426,7 +494,15 @@ export const workspacesLayer = (
              * same single cleanup execution. The handle stays live for
              * `describe` and `changeLocation` until the lease itself closes.
              */
-            return Effect.mapError(custody.adopt(inner, lifetime), () => workspaceClosed(lease.id))
+            return custody.adopt(inner, lifetime).pipe(
+              Effect.mapError(() => workspaceClosed(lease.id)),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  entry.state.adopted = true
+                }),
+              ),
+              Effect.uninterruptible,
+            )
           }),
         )
 
@@ -440,12 +516,7 @@ export const workspacesLayer = (
 
           if (inner === undefined) return Effect.void
 
-          return Effect.andThen(
-            Effect.ignore(custody.release(inner)),
-            Effect.sync(() => {
-              entries.delete(lease)
-            }),
-          )
+          return custody.release(inner)
         })
 
       function mintWorkspace(id: string): WorkspaceLease {
@@ -454,7 +525,7 @@ export const workspacesLayer = (
         return { id } as WorkspaceLease
       }
 
-      return { acquire, changeLocation, describe, adopt, release }
+      return { admit, admitRepository, acquire, changeLocation, describe, adopt, release }
     }),
   )
 }

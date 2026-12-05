@@ -20,8 +20,10 @@
  * state, guidance and authority all live in the caller-scoped pipeline
  * below; this file owns the carrier and nothing else.
  */
+import { lookup } from "node:dns/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, Server, ServerResponse } from "node:http"
+import { isIP } from "node:net"
 
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -32,6 +34,7 @@ import { createBearerVerifier } from "../../caller/index.ts"
 import type { Caller } from "../../caller/index.ts"
 import type { McpEndpoint, PeerAbilities } from "../../mcp/index.ts"
 import { assemblePipeline } from "./assembly.ts"
+import { formatHttpHost, httpHostError, parseHttpHost } from "./parse.ts"
 import { buildMcp, receiveRpc } from "./rpc.ts"
 import type { HttpOptions, HttpServerHandle } from "./types.ts"
 
@@ -48,8 +51,14 @@ const writeJson = (response: ServerResponse, status: number, body: Schema.Json):
   response.end(text)
 }
 
-const readBody = (request: IncomingMessage, limit: number): Promise<string> =>
+const readBody = (request: IncomingMessage, limit: number): Promise<string | undefined> =>
   new Promise((resolve, reject) => {
+    if (Number(request.headers["content-length"]) > limit) {
+      resolve(undefined)
+
+      return
+    }
+
     const chunks: Array<Buffer> = []
     let total = 0
 
@@ -57,8 +66,9 @@ const readBody = (request: IncomingMessage, limit: number): Promise<string> =>
       total += chunk.length
 
       if (total > limit) {
-        reject(new Error("body too large"))
-        request.destroy()
+        request.pause()
+        chunks.length = 0
+        resolve(undefined)
 
         return
       }
@@ -79,20 +89,37 @@ const readBody = (request: IncomingMessage, limit: number): Promise<string> =>
  * Starts the HTTP server product. Requires at least one bearer key; an
  * unauthenticated listener is never a product this host serves.
  */
-export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle> => {
+export const httpServer = async (
+  options: HttpOptions,
+  resolve: (host: string) => Promise<{ readonly address: string }> = lookup,
+): Promise<HttpServerHandle> => {
+  const host = parseHttpHost(options.host ?? "127.0.0.1")
+
+  if (host === undefined) throw new Error(httpHostError)
+
+  if (options.authTokens.some((key) => /\s/.test(key))) {
+    throw new Error("httpServer requires bearer keys without whitespace")
+  }
+
   const verifier = createBearerVerifier(options.authTokens)
 
   if (verifier.size === 0) {
     throw new Error("httpServer requires at least one bearer key")
   }
 
-  const assembly = await assemblePipeline(options)
+  // Resolve once so a configured name cannot bind an unspecified address.
+  const bindAddress = isIP(host) === 0 ? (await resolve(host)).address : host
+
+  if (parseHttpHost(bindAddress) === undefined) throw new Error(httpHostError)
+
+  const assembly = await assemblePipeline(options, options.authTokens)
 
   try {
     const mcpService = await buildMcp(assembly, options)
     const endpoints = new Map<Caller["id"], McpEndpoint>()
     const mcpPath = options.path ?? "/mcp"
     let origin = ""
+    let authority = ""
     let closing: Promise<void> | undefined
 
     const endpointFor = (caller: Caller): McpEndpoint => {
@@ -115,6 +142,15 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
       request: IncomingMessage,
       response: ServerResponse,
     ): Promise<void> => {
+      if (
+        request.headersDistinct.host?.length !== 1 ||
+        request.headers.host?.toLowerCase() !== authority
+      ) {
+        writeJson(response, 403, { error: "host_refused" })
+
+        return
+      }
+
       const url = request.url ?? "/"
       const path = url.split("?", 1)[0] ?? "/"
 
@@ -162,11 +198,10 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
         return
       }
 
-      let bodyText: string
+      const bodyText = await readBody(request, 4 * 1024 * 1024)
 
-      try {
-        bodyText = await readBody(request, 4 * 1024 * 1024)
-      } catch {
+      if (bodyText === undefined) {
+        response.setHeader("connection", "close")
         writeJson(response, 413, { error: "body_too_large" })
 
         return
@@ -196,14 +231,13 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
       })
     })
 
-    const host = options.host ?? "127.0.0.1"
     const requestedPort = options.port ?? 0
 
-    const addressHost = host.includes(":") ? "[" + host + "]" : host
+    const addressHost = formatHttpHost(host)
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject)
-      server.listen(requestedPort, host, () => {
+      server.listen(requestedPort, bindAddress, () => {
         server.off("error", reject)
         resolve()
       })
@@ -219,6 +253,7 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
     const url = "http://" + addressHost + ":" + String(port)
 
     origin = new URL(url).origin
+    authority = new URL(url).host.toLowerCase()
 
     const shutdown = async (): Promise<void> => {
       const stopped = new Promise<void>((resolve) => {

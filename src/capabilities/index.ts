@@ -36,21 +36,30 @@
  * an id prefix or a hint to derive policy: `withReplacedDescription` exists
  * precisely so the structural proof can rewrite every description while
  * grants, denials and annotations remain bit-for-bit unchanged.
+ *
+ * A declared confirmation policy inserts a zero-effect preview after every
+ * admission gate and before `perform`. Its opaque token is bound to caller,
+ * operation, target and canonical arguments, expires after five minutes, and
+ * is consumed atomically before the single permitted execution.
  */
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+
+import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Match from "effect/Match"
 import * as Option from "effect/Option"
+import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 
 import { Authority, Evidence } from "../authority/index.ts"
 import type { AutonomyLevel, Demand, EffectKind, Grant } from "../authority/index.ts"
 import type { AuthorityUnverifiable, Denied } from "../authority/index.ts"
 import { Callers, NotVisible } from "../caller/index.ts"
-import type { Caller, Conversation, TargetRef } from "../caller/index.ts"
+import type { Caller, CallerId, Conversation, TargetRef } from "../caller/index.ts"
 import type { DelegationUnavailable } from "../caller/index.ts"
-import { Disclosure, ReleasePayload } from "../disclosure/index.ts"
+import { Disclosure, ReleasePayload, releasedJson } from "../disclosure/index.ts"
 import type { Audience, JsonProtection, Released } from "../disclosure/index.ts"
 import type { DisclosureRefused, ProtectedBytes } from "../disclosure/index.ts"
 import { Guidance } from "../guidance/index.ts"
@@ -61,6 +70,22 @@ import type { GuidanceRequired, Prerequisite } from "../guidance/index.ts"
 // ---------------------------------------------------------------------------
 
 export type OperationId = string
+
+export const strictArgumentOptions = { onExcessProperty: "error" } as const
+
+/** Operation arguments are JSON objects, not arbitrary JSON values. */
+export const isArgumentObject = (
+  value: Schema.Json,
+): value is Readonly<Record<string, Schema.Json>> => {
+  if (!Predicate.isObject(value) || Array.isArray(value)) return false
+
+  const prototype: unknown = Object.getPrototypeOf(value)
+
+  return prototype === Object.prototype || prototype === null
+}
+
+/** Effect's zero-field Struct does not check excess properties. */
+export const EmptyArguments = Schema.Record(Schema.String, Schema.Never)
 
 /** The complete runtime vocabulary of operation families. */
 export const OPERATION_FAMILIES = [
@@ -78,6 +103,17 @@ export type OperationFamily = (typeof OPERATION_FAMILIES)[number]
 export type ReplayPolicy = "safe_read" | "no_retry"
 
 export type JsonSchemaObject = { readonly [key: string]: Schema.Json }
+
+const readJsonObject = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))
+
+/** Advertise the same closed structs and open maps as the argument decoder. */
+export const argumentJsonSchema = (codec: Schema.Constraint): JsonSchemaObject => {
+  const { schema, definitions } = Schema.toJsonSchemaDocument(codec, strictArgumentOptions)
+
+  return readJsonObject(
+    Object.keys(definitions).length === 0 ? schema : { ...schema, $defs: definitions },
+  )
+}
 
 /**
  * Presentation hints a client may use to render affordances. They are never
@@ -133,6 +169,19 @@ export class InvalidInput extends Schema.TaggedError<InvalidInput>()("InvalidInp
   message: Schema.String,
   detail: Schema.optional(Schema.String),
 }) {}
+
+export class ConfirmationInvalid extends Schema.TaggedError<ConfirmationInvalid>()(
+  "ConfirmationInvalid",
+  { message: Schema.String },
+) {}
+
+const readEmptyArguments = Schema.decodeUnknownEffect(EmptyArguments)
+
+export const decodeEmptyArguments = (input: Schema.Json): Effect.Effect<void, InvalidInput> =>
+  readEmptyArguments(input).pipe(
+    Effect.asVoid,
+    Effect.mapError(() => new InvalidInput({ message: "arguments must be an empty object" })),
+  )
 
 export class PeerFailure extends Schema.TaggedError<PeerFailure>()("PeerFailure", {
   code: Schema.String,
@@ -239,11 +288,13 @@ export type ProtectValues = (values: ReadonlyArray<string>) => Effect.Effect<voi
  */
 export interface Definition<I, O> {
   readonly facts: OperationFacts
+  readonly confirmation?: ConfirmationPolicy<I>
   readonly decode: (input: Schema.Json) => Effect.Effect<I, InvalidInput>
   readonly target: (input: I) => TargetRef
   readonly demand: (input: I) => Demand
   readonly evidence?: (who: Invocation, input: I) => Effect.Effect<Evidence, OperationFailure>
   readonly sensitiveValues?: () => Effect.Effect<ReadonlyArray<string>>
+  readonly sensitiveInputValues?: (input: I) => ReadonlyArray<string>
   readonly perform: (
     grant: Grant,
     input: I,
@@ -251,6 +302,11 @@ export interface Definition<I, O> {
     protect: ProtectValues,
   ) => Effect.Effect<O, OperationFailure>
   readonly classify: (input: I, output: O) => ReleaseInput
+  readonly afterRelease?: (
+    who: Invocation,
+    output: O,
+    released: Released<"client">,
+  ) => Effect.Effect<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -281,12 +337,14 @@ type ErasedExecution = (
 export interface BoundOperation {
   readonly [boundBrand]: true
   readonly facts: OperationFacts
+  readonly advertised: boolean
 }
 
 /** Hidden body carried behind the opaque public handle. */
 interface BoundBody {
   readonly [boundBrand]: true
   readonly facts: OperationFacts
+  readonly advertised: boolean
   readonly execute: ErasedExecution
 }
 
@@ -401,6 +459,7 @@ export class ProtectedBytesFailure extends Schema.TaggedError<ProtectedBytesFail
  */
 export type InvocationFailure =
   | InvalidInput
+  | ConfirmationInvalid
   | OperationNotFound
   | GuidanceRequiredFailure
   | DeniedFailure
@@ -417,10 +476,210 @@ export type InvocationFailure =
   | ProtectedBytesFailure
 
 // ---------------------------------------------------------------------------
+// Intent-bound approval for consequential operations
+// ---------------------------------------------------------------------------
+
+export const CONFIRMATION_FIELD = "confirmToken"
+
+export interface ConfirmationPolicy<I> {
+  readonly effectiveTarget?: (input: I) => Schema.Json
+  readonly kind: "destructive" | "spending" | "shared_impact"
+  /** An optional safe summary of the action's specific target, without secret values. */
+  readonly describe?: (input: I) => string
+}
+
+const CONFIRMATION_TTL_MS = 5 * 60 * 1_000
+
+const ConfirmationToken = Schema.NonEmptyString.annotate({
+  description: "Omit to preview. Supply the preview token only after explicit user approval.",
+})
+
+const isConfirmationToken = Schema.is(ConfirmationToken)
+const confirmationTokenSchema = argumentJsonSchema(ConfirmationToken)
+
+const invalidConfirmation = () =>
+  new ConfirmationInvalid({
+    message: "confirmation token is invalid or expired; request a fresh preview",
+  })
+
+const withConfirmationSchema = (schema: JsonSchemaObject) => {
+  const properties = schema["properties"]
+  const existing = properties !== undefined && isArgumentObject(properties) ? properties : {}
+
+  return {
+    ...schema,
+    properties: {
+      ...existing,
+      [CONFIRMATION_FIELD]: confirmationTokenSchema,
+    },
+  } satisfies JsonSchemaObject
+}
+
+const canonicalJson = (value: Schema.Json): string => {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]"
+
+  if (!isArgumentObject(value)) return JSON.stringify(value)
+
+  const members = Object.entries(value).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  )
+
+  return (
+    "{" +
+    members.map(([key, member]) => JSON.stringify(key) + ":" + canonicalJson(member)).join(",") +
+    "}"
+  )
+}
+
+interface PendingConfirmation {
+  readonly argsHash: Buffer
+  readonly tokenHash: Buffer
+  readonly expiresAt: number
+}
+
+const sha256 = (value: string): Buffer => createHash("sha256").update(value).digest()
+
+const makeConfirmationGate = (
+  operation: OperationId,
+  impactKind: ConfirmationPolicy<never>["kind"],
+  confirmationRandomBytes: (size: number) => Uint8Array,
+) => {
+  // Each bound operation owns only its newest offer per principal. Keeping
+  // the map here also prevents a token crossing between two bound peers.
+  const pending = new Map<CallerId, PendingConfirmation>()
+
+  return (
+    caller: CallerId,
+    target: TargetRef,
+    args: Schema.Json,
+    token: string | undefined,
+    details: { readonly summary: string; readonly target: Schema.Json },
+    effectiveTarget: Schema.Json,
+  ): Effect.Effect<Schema.Json | undefined, ConfirmationInvalid> =>
+    Clock.clockWith((clock) =>
+      Effect.suspend(() => {
+        const argsHash = sha256(
+          canonicalJson([target.kind, target.id, target.scope ?? null, args, effectiveTarget]),
+        )
+
+        const now = clock.currentTimeMillisUnsafe()
+
+        if (token !== undefined) {
+          const entry = pending.get(caller)
+
+          if (entry === undefined || now >= entry.expiresAt) {
+            pending.delete(caller)
+
+            return Effect.fail(invalidConfirmation())
+          }
+
+          if (
+            !timingSafeEqual(entry.argsHash, argsHash) ||
+            !timingSafeEqual(entry.tokenHash, sha256(token))
+          ) {
+            return Effect.fail(invalidConfirmation())
+          }
+
+          pending.delete(caller)
+
+          return Effect.succeed(undefined)
+        }
+
+        for (const [principal, entry] of pending) {
+          if (entry.expiresAt <= now) pending.delete(principal)
+        }
+
+        const confirmToken = Buffer.from(confirmationRandomBytes(32)).toString("hex")
+        const expiresAt = now + CONFIRMATION_TTL_MS
+
+        pending.set(caller, { argsHash, tokenHash: sha256(confirmToken), expiresAt })
+
+        return Effect.succeed({
+          preview: true,
+          confirmToken,
+          expiresAt,
+          operation,
+          impactKind,
+          ...details,
+          nextStep:
+            "Show this preview to the user, get their explicit approval, and re-run with the exact same arguments plus confirmToken.",
+        })
+      }),
+    )
+}
+
+const previewProtection: JsonProtection = {
+  fixedKeys: [
+    "preview",
+    CONFIRMATION_FIELD,
+    "expiresAt",
+    "operation",
+    "impactKind",
+    "target",
+    "summary",
+    "nextStep",
+  ],
+  atomicKeys: [CONFIRMATION_FIELD],
+}
+
+const targetFields: ReadonlySet<string> = new Set([
+  "automationDirName",
+  "automationId",
+  "basePath",
+  "branch",
+  "branchName",
+  "computerId",
+  "cronId",
+  "cwd",
+  "documentId",
+  "environmentId",
+  "fileId",
+  "groupId",
+  "keyId",
+  "name",
+  "operationId",
+  "organizationId",
+  "path",
+  "profileId",
+  "repoName",
+  "serverName",
+  "serviceAccountId",
+  "sessionId",
+  "spaceId",
+  "templateId",
+  "userId",
+  "wikiRunId",
+  "workingDirectory",
+  "workstreamId",
+  "worktreePath",
+])
+
+const previewTarget = (target: TargetRef, args: Schema.Json) => {
+  const fields: Array<readonly [string, string]> = []
+
+  const collect = (input: Schema.Json, prefix: string): void => {
+    if (!isArgumentObject(input)) return
+
+    for (const [key, value] of Object.entries(input)) {
+      if (targetFields.has(key) && Predicate.isString(value)) {
+        fields.push([prefix + key, value])
+      } else if (key === "body" || key === "source") {
+        collect(value, prefix + key + ".")
+      }
+    }
+  }
+
+  collect(args, "")
+
+  return { kind: target.kind, id: target.id, fields: Object.fromEntries(fields) }
+}
+
+// ---------------------------------------------------------------------------
 // Service interface
 // ---------------------------------------------------------------------------
 
 export interface CapabilitiesApi {
+  readonly completeDelivery: (released: Released<"client">) => Effect.Effect<void>
   readonly bind: <I, O>(definition: Definition<I, O>) => BoundOperation
   readonly assemble: (
     entries: ReadonlyArray<BoundOperation>,
@@ -478,6 +737,7 @@ export const withReplacedDescription = (
   const rebound: BoundBody = {
     [boundBrand]: true,
     facts: { ...body.facts, description: newDescription },
+    advertised: body.advertised,
     execute: body.execute,
   }
 
@@ -836,289 +1096,470 @@ const translateDelegation = (id: OperationId, failure: DelegationUnavailable) =>
  * closes over them so the gates an operation passes through are fixed at
  * binding time.
  */
-export const capabilitiesLayer: Layer.Layer<
-  Capabilities,
-  never,
-  Callers | Authority | Guidance | Disclosure
-> = Layer.effect(
-  Capabilities,
-  Effect.gen(function* () {
-    const callers = yield* Callers
-    const authority = yield* Authority
-    const guidance = yield* Guidance
-    const disclosure = yield* Disclosure
+export type CapabilitiesOptions = {
+  readonly confirmationRandomBytes?: (size: number) => Uint8Array
+}
 
-    const errorAccess: ErrorAudienceAccess = {
-      audience: (sink, recipientId) => disclosure.audience(sink, recipientId),
-      release: (input, to) => disclosure.release(input, to),
-    }
+export const makeCapabilitiesLayer = (
+  options: CapabilitiesOptions = {},
+): Layer.Layer<Capabilities, never, Callers | Authority | Guidance | Disclosure> =>
+  Layer.effect(
+    Capabilities,
+    Effect.gen(function* () {
+      const callers = yield* Callers
+      const authority = yield* Authority
+      const guidance = yield* Guidance
+      const disclosure = yield* Disclosure
+      const deliveries = new WeakMap<Released<"client">, Effect.Effect<void>>()
 
-    const gates: GateServices = {
-      checkGuidance: (who, prerequisite) =>
-        guidance.check(who.conversation, prerequisite).pipe(
-          Effect.mapError(
-            (required: GuidanceRequired) =>
-              new GuidanceRequiredFailure({
-                message: required.message,
-                edition: required.edition,
-              }),
-          ),
-        ),
+      const completeDelivery: CapabilitiesApi["completeDelivery"] = (released) =>
+        Effect.suspend(() => {
+          const completed = deliveries.get(released)
 
-      delegate: (caller, id, target) =>
-        callers.delegate(caller, target).pipe(
-          Effect.mapError((unavailable: DelegationUnavailable) =>
-            translateDelegation(id, unavailable),
-          ),
-          Effect.asVoid,
-        ),
+          deliveries.delete(released)
 
-      decide: (caller, target, demand, evidence) =>
-        authority.decide(caller, target, demand, evidence).pipe(Effect.mapError(translateDecision)),
-
-      scrub: (who, failure, sensitiveValues) =>
-        scrubFailureText(errorAccess, who, failure, sensitiveValues),
-
-      release: (who, input) =>
-        Effect.flatMap(disclosure.audience("client", String(who.caller.id)), (audience) =>
-          disclosure.release(input, audience).pipe(Effect.mapError(translateRefusal)),
-        ),
-
-      ceiling: () => authority.ceiling(),
-    }
-
-    const bind: CapabilitiesApi["bind"] = <I, O>(definition: Definition<I, O>): BoundOperation => {
-      const evidenceFor = (
-        who: Invocation,
-        input: I,
-        demand: Demand,
-      ): Effect.Effect<Evidence, OperationFailure> => {
-        if (definition.evidence !== undefined) return definition.evidence(who, input)
-
-        const ceiling: AutonomyLevel = gates.ceiling()
-
-        const withLevel =
-          demand.requestedLevel !== undefined
-            ? { ceiling, requestedLevel: demand.requestedLevel }
-            : { ceiling }
-
-        const complete =
-          demand.skipPermissionsUnsafe !== undefined
-            ? { ...withLevel, skipPermissionsUnsafe: demand.skipPermissionsUnsafe }
-            : withLevel
-
-        return Effect.succeed(Evidence.Explicit(complete))
-      }
-
-      /*
-       * The one and only erasure point. Inside this closure the owner's `I`
-       * and `O` are in scope for every step; the only values crossing the
-       * boundary are raw JSON in and a released client value out. Type
-       * information is never discarded and re-asserted: each step consumes
-       * exactly what the previous step produced.
-       */
-      const installationSensitiveValues = (): Effect.Effect<ReadonlyArray<string>> =>
-        definition.sensitiveValues === undefined ? Effect.succeed([]) : definition.sensitiveValues()
-
-      const execute: ErasedExecution = (who, input) =>
-        Effect.gen(function* () {
-          const performedSensitiveValues = new Set<string>()
-
-          const protectValues: ProtectValues = (values) =>
-            Effect.sync(() => {
-              for (const value of values) {
-                if (value.length > 0) performedSensitiveValues.add(value)
-              }
-            })
-
-          /*
-           * Every owner-authored failure — decode, evidence and perform
-           * alike — crosses the error audience before it surfaces, so a
-           * secret embedded in any free-text field cannot leak through a
-           * failure message.
-           */
-          const scrubbed = <A>(
-            program: Effect.Effect<A, OperationFailure>,
-          ): Effect.Effect<A, OperationFailure> =>
-            Effect.matchEffect(program, {
-              onFailure: (failure) =>
-                Effect.flatMap(installationSensitiveValues(), (sensitiveValues) =>
-                  Effect.flatMap(
-                    gates.scrub(who, failure, [...sensitiveValues, ...performedSensitiveValues]),
-                    (clean) => Effect.fail(clean),
-                  ),
-                ),
-              onSuccess: (value) => Effect.succeed(value),
-            })
-
-          // Decode first: malformed input fails before every other gate.
-          const decoded = yield* scrubbed(definition.decode(input))
-
-          if (definition.facts.prerequisite !== undefined) {
-            yield* gates.checkGuidance(who, definition.facts.prerequisite)
-          }
-
-          const target = definition.target(decoded)
-          const demand = definition.demand(decoded)
-
-          // Target delegation; an unavailable target is indistinguishable
-          // from an invisible operation.
-          yield* gates.delegate(who.caller, definition.facts.id, target)
-
-          // Evidence and the authority decision. Denial and unverifiable
-          // authority both precede any effect, so `perform` never runs for
-          // a refused decision.
-          const evidence = yield* scrubbed(evidenceFor(who, decoded, demand))
-          const grant = yield* gates.decide(who.caller, target, demand, evidence)
-
-          const output = yield* scrubbed(definition.perform(grant, decoded, who, protectValues))
-
-          // Classification and release for the client audience. The output
-          // crosses no boundary until disclosure approves it; an empty
-          // payload stays `Empty` and a JSON null stays `null`. Once a
-          // non-read perform has returned, a release refusal cannot be
-          // reported as a definite failure: the effect may already have
-          // reached the peer.
-          const classified = definition.classify(decoded, output)
-          const installationValues = yield* installationSensitiveValues()
-
-          return yield* gates
-            .release(who, {
-              ...classified,
-              sensitiveValues: [
-                ...installationValues,
-                ...performedSensitiveValues,
-                ...(classified.sensitiveValues ?? []),
-              ],
-            })
-            .pipe(
-              Effect.mapError((failure) =>
-                definition.facts.effect === "read"
-                  ? failure
-                  : new DeliveryUncertain({
-                      message:
-                        "the operation may have been applied, but its reply could not be disclosed safely",
-                    }),
-              ),
-            )
+          return completed ?? Effect.void
         })
 
-      const body: BoundBody = {
-        [boundBrand]: true,
-        facts: definition.facts,
-        execute,
+      const confirmationRandomBytes = options.confirmationRandomBytes ?? randomBytes
+
+      const errorAccess: ErrorAudienceAccess = {
+        audience: (sink, recipientId) => disclosure.audience(sink, recipientId),
+        release: (input, to) => disclosure.release(input, to),
       }
 
-      return body
-    }
+      const gates: GateServices = {
+        checkGuidance: (who, prerequisite) =>
+          guidance.check(who.conversation, prerequisite).pipe(
+            Effect.mapError(
+              (required: GuidanceRequired) =>
+                new GuidanceRequiredFailure({
+                  message: required.message,
+                  edition: required.edition,
+                }),
+            ),
+          ),
 
-    const assemble: CapabilitiesApi["assemble"] = (entries) =>
-      Effect.suspend((): Effect.Effect<Catalog, DuplicateIdentity | InvalidEntry> => {
-        const bodies: Array<BoundBody> = []
-        const byKey = new Map<string, BoundBody>()
+        delegate: (caller, id, target) =>
+          callers.delegate(caller, target).pipe(
+            Effect.mapError((unavailable: DelegationUnavailable) =>
+              translateDelegation(id, unavailable),
+            ),
+            Effect.asVoid,
+          ),
 
-        for (const entry of entries) {
-          const body = readBound(entry)
-          const canonical = body.facts.id
+        decide: (caller, target, demand, evidence) =>
+          authority
+            .decide(caller, target, demand, evidence)
+            .pipe(Effect.mapError(translateDecision)),
 
-          if (blank(canonical)) {
+        scrub: (who, failure, sensitiveValues) =>
+          scrubFailureText(errorAccess, who, failure, sensitiveValues),
+
+        release: (who, input) =>
+          Effect.flatMap(disclosure.audience("client", String(who.caller.id)), (audience) =>
+            disclosure.release(input, audience).pipe(Effect.mapError(translateRefusal)),
+          ),
+
+        ceiling: () => authority.ceiling(),
+      }
+
+      const bind: CapabilitiesApi["bind"] = <I, O>(
+        definition: Definition<I, O>,
+      ): BoundOperation => {
+        const confirmation = definition.confirmation
+
+        const refusal = authority.admission({
+          effect: definition.facts.effect,
+          operation: definition.facts.id,
+        })
+
+        const confirm =
+          confirmation === undefined
+            ? undefined
+            : makeConfirmationGate(definition.facts.id, confirmation.kind, confirmationRandomBytes)
+
+        const evidenceFor = (
+          who: Invocation,
+          input: I,
+          demand: Demand,
+        ): Effect.Effect<Evidence, OperationFailure> => {
+          if (definition.evidence !== undefined) return definition.evidence(who, input)
+
+          const ceiling: AutonomyLevel = gates.ceiling()
+
+          const withLevel =
+            demand.requestedLevel !== undefined
+              ? { ceiling, requestedLevel: demand.requestedLevel }
+              : { ceiling }
+
+          const complete =
+            demand.skipPermissionsUnsafe !== undefined
+              ? { ...withLevel, skipPermissionsUnsafe: demand.skipPermissionsUnsafe }
+              : withLevel
+
+          return Effect.succeed(Evidence.Explicit(complete))
+        }
+
+        /*
+         * The one and only erasure point. Inside this closure the owner's `I`
+         * and `O` are in scope for every step; the only values crossing the
+         * boundary are raw JSON in and a released client value out. Type
+         * information is never discarded and re-asserted: each step consumes
+         * exactly what the previous step produced.
+         */
+        const installationSensitiveValues = (): Effect.Effect<ReadonlyArray<string>> =>
+          definition.sensitiveValues === undefined
+            ? Effect.succeed([])
+            : definition.sensitiveValues()
+
+        const execute: ErasedExecution = (who, input) =>
+          Effect.gen(function* () {
+            if (refusal !== undefined) return yield* translateDecision(refusal)
+
+            const performedSensitiveValues = new Set<string>()
+
+            const protectValues: ProtectValues = (values) =>
+              Effect.sync(() => {
+                for (const value of values) {
+                  if (value.length > 0) performedSensitiveValues.add(value)
+                }
+              })
+
+            /*
+             * Every owner-authored failure — decode, evidence and perform
+             * alike — crosses the error audience before it surfaces, so a
+             * secret embedded in any free-text field cannot leak through a
+             * failure message.
+             */
+            const scrubbed = <A>(
+              program: Effect.Effect<A, OperationFailure>,
+            ): Effect.Effect<A, OperationFailure> =>
+              Effect.matchEffect(program, {
+                onFailure: (failure) =>
+                  Effect.flatMap(installationSensitiveValues(), (sensitiveValues) =>
+                    Effect.flatMap(
+                      gates.scrub(who, failure, [...sensitiveValues, ...performedSensitiveValues]),
+                      (clean) => Effect.fail(clean),
+                    ),
+                  ),
+                onSuccess: (value) => Effect.succeed(value),
+              })
+
+            // Decode first: malformed input fails before every other gate.
+            if (!isArgumentObject(input)) {
+              return yield* new InvalidInput({ message: "arguments must be a plain object" })
+            }
+
+            const { confirmToken, ...operands } = input
+            let token: string | undefined
+            let args = input
+
+            if (confirmation !== undefined) {
+              if (Object.hasOwn(input, CONFIRMATION_FIELD)) {
+                if (!isConfirmationToken(confirmToken)) return yield* invalidConfirmation()
+
+                token = confirmToken
+              }
+
+              // Embedded callers may retain references to their arguments.
+              // Decode and bind the token against the same private snapshot.
+              args = yield* Effect.try({
+                try: () => readJsonObject(structuredClone(operands)),
+                catch: () => new InvalidInput({ message: "arguments must contain JSON values" }),
+              })
+            } else if (Object.hasOwn(input, CONFIRMATION_FIELD)) {
+              return yield* new InvalidInput({
+                message: "this operation does not accept confirmToken",
+              })
+            }
+
+            const decoded = yield* scrubbed(definition.decode(args))
+
+            if (definition.sensitiveInputValues !== undefined) {
+              yield* protectValues(definition.sensitiveInputValues(decoded))
+            }
+
+            if (definition.facts.prerequisite !== undefined) {
+              yield* gates.checkGuidance(who, definition.facts.prerequisite)
+            }
+
+            const target = definition.target(decoded)
+            const demand = definition.demand(decoded)
+
+            // Target delegation; an unavailable target is indistinguishable
+            // from an invisible operation.
+            yield* gates.delegate(who.caller, definition.facts.id, target)
+
+            // Evidence and the authority decision. Denial and unverifiable
+            // authority both precede any effect, so `perform` never runs for
+            // a refused decision.
+            const evidence = yield* scrubbed(evidenceFor(who, decoded, demand))
+            const grant = yield* gates.decide(who.caller, target, demand, evidence)
+
+            if (confirmation !== undefined && confirm !== undefined) {
+              const summary =
+                confirmation.describe?.(decoded) ??
+                `${definition.facts.id} on ${target.scope ?? target.id}`
+
+              const sensitiveValues = yield* installationSensitiveValues()
+
+              const effectiveTarget = confirmation.effectiveTarget?.(decoded) ?? args
+              const details = { summary, target: previewTarget(target, effectiveTarget) }
+
+              const safe =
+                token === undefined
+                  ? yield* gates.release(who, {
+                      payload: ReleasePayload.JsonValue({ value: details }),
+                      sensitiveValues: [...sensitiveValues, ...performedSensitiveValues],
+                      jsonProtection: { fixedKeys: ["summary", "target"] },
+                    })
+                  : undefined
+
+              const released =
+                safe === undefined ? undefined : Option.getOrUndefined(releasedJson(safe))
+
+              const clean =
+                released !== undefined && isArgumentObject(released) ? released : undefined
+
+              const previewDetails = {
+                summary: Predicate.isString(clean?.["summary"])
+                  ? clean["summary"]
+                  : definition.facts.id,
+                target: clean?.["target"] ?? null,
+              }
+
+              const preview = yield* confirm(
+                who.caller.id,
+                target,
+                args,
+                token,
+                previewDetails,
+                effectiveTarget,
+              )
+
+              if (preview !== undefined) {
+                const releasePreview = (
+                  attempt: number,
+                ): Effect.Effect<Released<"client">, InvocationFailure> =>
+                  Effect.gen(function* () {
+                    const candidate =
+                      attempt === 0
+                        ? preview
+                        : yield* confirm(
+                            who.caller.id,
+                            target,
+                            args,
+                            undefined,
+                            previewDetails,
+                            effectiveTarget,
+                          )
+
+                    if (candidate === undefined) return yield* invalidConfirmation()
+
+                    return yield* gates
+                      .release(who, {
+                        payload: ReleasePayload.JsonValue({ value: candidate }),
+                        jsonProtection: previewProtection,
+                      })
+                      .pipe(
+                        // Short protected values can collide with a random token.
+                        // Remint only that refusal; no operation has performed yet.
+                        Effect.catchTag("DisclosureRefused", (failure) =>
+                          attempt < 8 && failure.reason === "protected-atomic-field"
+                            ? releasePreview(attempt + 1)
+                            : Effect.fail(failure),
+                        ),
+                      )
+                  })
+
+                return yield* releasePreview(0)
+              }
+            }
+
+            const output = yield* scrubbed(definition.perform(grant, decoded, who, protectValues))
+
+            // Classification and release for the client audience. The output
+            // crosses no boundary until disclosure approves it; an empty
+            // payload stays `Empty` and a JSON null stays `null`. Once a
+            // non-read perform has returned, a release refusal cannot be
+            // reported as a definite failure: the effect may already have
+            // reached the peer.
+            const classified = definition.classify(decoded, output)
+            const installationValues = yield* installationSensitiveValues()
+
+            return yield* gates
+              .release(who, {
+                ...classified,
+                sensitiveValues: [
+                  ...installationValues,
+                  ...performedSensitiveValues,
+                  ...(classified.sensitiveValues ?? []),
+                ],
+              })
+              .pipe(
+                Effect.tap((released) =>
+                  Effect.sync(() => {
+                    const delivery = definition.afterRelease?.(who, output, released)
+
+                    if (delivery !== undefined) deliveries.set(released, delivery)
+                  }),
+                ),
+                Effect.mapError((failure) =>
+                  definition.facts.effect === "read"
+                    ? failure
+                    : new DeliveryUncertain({
+                        message:
+                          "the operation may have been applied, but its reply could not be disclosed safely",
+                      }),
+                ),
+              )
+          })
+
+        const description =
+          (definition.facts.prerequisite === undefined
+            ? ""
+            : "Call skill_read before this operation. ") +
+          definition.facts.description +
+          (confirmation === undefined
+            ? ""
+            : " First call returns a preview with confirmToken; confirm only after user approval.") +
+          (confirmation?.kind === "spending"
+            ? " This can consume paid resources or incur charges."
+            : "")
+
+        const facts = {
+          ...definition.facts,
+          description,
+          inputSchema:
+            confirmation === undefined
+              ? definition.facts.inputSchema
+              : withConfirmationSchema(definition.facts.inputSchema),
+        }
+
+        const body: BoundBody = {
+          [boundBrand]: true,
+          facts,
+          advertised: refusal === undefined,
+          execute,
+        }
+
+        return body
+      }
+
+      const assemble: CapabilitiesApi["assemble"] = (entries) =>
+        Effect.suspend((): Effect.Effect<Catalog, DuplicateIdentity | InvalidEntry> => {
+          const bodies: Array<BoundBody> = []
+          const byKey = new Map<string, BoundBody>()
+
+          for (const entry of entries) {
+            const body = readBound(entry)
+            const canonical = body.facts.id
+
+            if (blank(canonical)) {
+              return Effect.fail(
+                new InvalidEntry({
+                  message: "operation id must not be blank",
+                  id: canonical,
+                  reason: "blank-id",
+                }),
+              )
+            }
+
+            const keys: Array<string> = [canonical]
+
+            for (const alias of body.facts.aliases ?? []) {
+              if (blank(alias)) {
+                return Effect.fail(
+                  new InvalidEntry({
+                    message: "operation alias must not be blank",
+                    id: canonical,
+                    reason: "blank-alias",
+                  }),
+                )
+              }
+
+              keys.push(alias)
+            }
+
+            for (const key of keys) {
+              const existing = byKey.get(key)
+
+              if (existing !== undefined) {
+                return Effect.fail(
+                  new DuplicateIdentity({
+                    message:
+                      'identity "' +
+                      key +
+                      '" is claimed by both "' +
+                      existing.facts.id +
+                      '" and "' +
+                      canonical +
+                      '"',
+                    id: key,
+                  }),
+                )
+              }
+
+              byKey.set(key, body)
+            }
+
+            bodies.push(body)
+          }
+
+          // SAFETY: the brand is module-private and construction is confined
+          // to this path; the frozen entry array and the copied lookup map
+          // are closed over and never mutated after this point.
+          const catalog: CatalogBody = {
+            [catalogBrand]: true,
+            size: bodies.length,
+            entries: Object.freeze(bodies.slice()),
+            byKey: new Map(byKey),
+          }
+
+          return Effect.succeed(catalog)
+        })
+
+      const resolveEntry = (
+        catalog: Catalog,
+        id: OperationId,
+      ): Effect.Effect<BoundBody, OperationNotFound> =>
+        Effect.suspend(() => {
+          const body = readCatalog(catalog).byKey.get(id)
+
+          if (body === undefined) {
             return Effect.fail(
-              new InvalidEntry({
-                message: "operation id must not be blank",
-                id: canonical,
-                reason: "blank-id",
+              new OperationNotFound({
+                message: 'no operation with id or alias "' + id + '" is visible',
+                id,
               }),
             )
           }
 
-          const keys: Array<string> = [canonical]
+          return Effect.succeed(body)
+        })
 
-          for (const alias of body.facts.aliases ?? []) {
-            if (blank(alias)) {
-              return Effect.fail(
-                new InvalidEntry({
-                  message: "operation alias must not be blank",
-                  id: canonical,
-                  reason: "blank-alias",
-                }),
-              )
-            }
+      const available: CapabilitiesApi["available"] = (catalog, _who) =>
+        Effect.succeed(
+          readCatalog(catalog)
+            .entries.filter((entry) => entry.advertised)
+            .map(descriptionOf),
+        )
 
-            keys.push(alias)
-          }
+      const describe: CapabilitiesApi["describe"] = (catalog, _who, id) =>
+        Effect.suspend(() => {
+          const body = readCatalog(catalog).byKey.get(id)
 
-          for (const key of keys) {
-            const existing = byKey.get(key)
+          if (body === undefined || !body.advertised) return Effect.fail(notVisible(id))
 
-            if (existing !== undefined) {
-              return Effect.fail(
-                new DuplicateIdentity({
-                  message:
-                    'identity "' +
-                    key +
-                    '" is claimed by both "' +
-                    existing.facts.id +
-                    '" and "' +
-                    canonical +
-                    '"',
-                  id: key,
-                }),
-              )
-            }
+          return Effect.succeed(descriptionOf(body))
+        })
 
-            byKey.set(key, body)
-          }
+      const invoke: CapabilitiesApi["invoke"] = (catalog, who, id, input) =>
+        Effect.flatMap(resolveEntry(catalog, id), (body) => body.execute(who, input))
 
-          bodies.push(body)
-        }
+      return { bind, assemble, available, describe, invoke, completeDelivery }
+    }),
+  )
 
-        // SAFETY: the brand is module-private and construction is confined
-        // to this path; the frozen entry array and the copied lookup map
-        // are closed over and never mutated after this point.
-        const catalog: CatalogBody = {
-          [catalogBrand]: true,
-          size: bodies.length,
-          entries: Object.freeze(bodies.slice()),
-          byKey: new Map(byKey),
-        }
-
-        return Effect.succeed(catalog)
-      })
-
-    const resolveEntry = (
-      catalog: Catalog,
-      id: OperationId,
-    ): Effect.Effect<BoundBody, OperationNotFound> =>
-      Effect.suspend(() => {
-        const body = readCatalog(catalog).byKey.get(id)
-
-        if (body === undefined) {
-          return Effect.fail(
-            new OperationNotFound({
-              message: 'no operation with id or alias "' + id + '" is visible',
-              id,
-            }),
-          )
-        }
-
-        return Effect.succeed(body)
-      })
-
-    const available: CapabilitiesApi["available"] = (catalog, _who) =>
-      Effect.succeed(readCatalog(catalog).entries.map(descriptionOf))
-
-    const describe: CapabilitiesApi["describe"] = (catalog, _who, id) =>
-      Effect.suspend(() => {
-        const body = readCatalog(catalog).byKey.get(id)
-
-        if (body === undefined) return Effect.fail(notVisible(id))
-
-        return Effect.succeed(descriptionOf(body))
-      })
-
-    const invoke: CapabilitiesApi["invoke"] = (catalog, who, id, input) =>
-      Effect.flatMap(resolveEntry(catalog, id), (body) => body.execute(who, input))
-
-    return { bind, assemble, available, describe, invoke }
-  }),
-)
+export const capabilitiesLayer = makeCapabilitiesLayer()

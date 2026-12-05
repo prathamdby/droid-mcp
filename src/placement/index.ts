@@ -38,7 +38,7 @@ import * as Stream from "effect/Stream"
 import { Authority, autonomyWithinCap } from "../authority/index.ts"
 import type { Grant } from "../authority/index.ts"
 import type { Caller } from "../caller/index.ts"
-import type { Lifetime } from "../custody/index.ts"
+import type { DrainFailed, Lifetime } from "../custody/index.ts"
 import type { DaemonFacet } from "../daemon-operations/index.ts"
 import type { RemoteFacet } from "../hosted-factory/index.ts"
 import { LocalExec, LocalNotice } from "../local-exec/index.ts"
@@ -55,7 +55,7 @@ import type {
   LocalWorkRef,
   PeerLost,
 } from "../local-exec/index.ts"
-import { Workspaces } from "../workspace/index.ts"
+import { RootDenied, Workspaces } from "../workspace/index.ts"
 import type { WorkspaceIntent, WorkspaceView } from "../workspace/index.ts"
 
 // ---------------------------------------------------------------------------
@@ -269,7 +269,7 @@ export interface ProviderHandle {
     grant: Grant,
   ) => Effect.Effect<PlacementForkOutcome, PlacementRejected | PlacementSubmissionUncertain>
   readonly adopt: (lifetime: Lifetime) => Effect.Effect<void, PlacementPeerLost>
-  readonly release: () => Effect.Effect<void>
+  readonly release: () => Effect.Effect<void, DrainFailed>
 }
 
 /**
@@ -371,7 +371,7 @@ export interface PlacementLeaseOperations {
 
   readonly adopt: (lifetime: Lifetime) => Effect.Effect<void, PlacementPeerLost>
 
-  readonly release: () => Effect.Effect<void>
+  readonly release: () => Effect.Effect<void, DrainFailed>
 }
 
 /**
@@ -627,25 +627,30 @@ export const placementLayer = (
        */
       const reframeOpenCause = (
         cause: Cause.Cause<InitFailed | ExecFacetUnsupported>,
+        cleanupMessage = "",
       ): Cause.Cause<NoEligibleProvider | OpenFailed> => {
         const found = Cause.findErrorOption(cause)
 
         if (Option.isNone(found)) {
           return Cause.fail(
-            new OpenFailed({ message: "the provider open was interrupted", reason: "interrupted" }),
+            new OpenFailed({
+              message: "the provider open was interrupted" + cleanupMessage,
+              reason: "interrupted",
+            }),
           )
         }
 
         const reframed = Match.value(found.value).pipe(
           Match.when(
             { _tag: "InitFailed" },
-            (variant) => new OpenFailed({ message: variant.message, reason: variant.reason }),
+            (variant) =>
+              new OpenFailed({ message: variant.message + cleanupMessage, reason: variant.reason }),
           ),
           Match.when(
             { _tag: "ExecFacetUnsupported" },
             (variant) =>
               new NoEligibleProvider({
-                message: variant.message,
+                message: variant.message + cleanupMessage,
                 reason: "provider_facility_missing",
               }),
           ),
@@ -680,19 +685,29 @@ export const placementLayer = (
             )
           }
 
-          const workspaceLease = yield* workspaces.acquire(caller, workspaceIntent).pipe(
-            Effect.mapError(
-              (failure) =>
-                new OpenFailed({
-                  message: failure.message,
-                  reason: "workspace_unavailable",
-                }),
-            ),
-          )
+          const workspaceLease = yield* workspaces
+            .acquire(
+              caller,
+              workspaceIntent.kind === "borrowed"
+                ? { ...workspaceIntent, canonical: true }
+                : workspaceIntent,
+            )
+            .pipe(
+              Effect.mapError(
+                (failure) =>
+                  new OpenFailed({
+                    message: failure.message,
+                    reason:
+                      failure instanceof RootDenied ? "workspace_denied" : "workspace_unavailable",
+                  }),
+              ),
+            )
 
-          const releaseWorkspace = Effect.orElseSucceed(
-            workspaces.release(workspaceLease),
-            () => undefined,
+          const releaseWorkspace = workspaces.release(workspaceLease).pipe(
+            Effect.match({
+              onFailure: (failure) => "; cleanup incomplete: " + failure.message,
+              onSuccess: () => "",
+            }),
           )
 
           const workspaceView = yield* workspaces.describe(workspaceLease).pipe(
@@ -703,15 +718,15 @@ export const placementLayer = (
                   reason: "workspace_unavailable",
                 }),
             ),
-            Effect.onError(() => releaseWorkspace),
+            Effect.onError(() => Effect.asVoid(releaseWorkspace)),
           )
 
           const opened = yield* Effect.exit(localExec.open(workspaceLease, grant, settings))
 
           if (Exit.isFailure(opened)) {
-            yield* releaseWorkspace
+            const cleanup = yield* releaseWorkspace
 
-            return yield* Effect.failCause(reframeOpenCause(opened.cause))
+            return yield* Effect.failCause(reframeOpenCause(opened.cause, cleanup))
           }
 
           const localLease = opened.value
@@ -730,11 +745,11 @@ export const placementLayer = (
 
           if (missing.length > 0) {
             yield* Effect.orElseSucceed(localExec.release(localLease), () => undefined)
-            yield* releaseWorkspace
+            const cleanup = yield* releaseWorkspace
 
             return yield* Effect.fail(
               new NoEligibleProvider({
-                message: "the local provider cannot satisfy every required facet",
+                message: "the local provider cannot satisfy every required facet" + cleanup,
                 reason: "unmet_required_facets",
                 missingFacets: [...missing],
               }),
@@ -874,10 +889,7 @@ export const placementLayer = (
                   )
               }),
             release: () =>
-              Effect.gen(function* () {
-                yield* Effect.orElseSucceed(localExec.release(localLease), () => undefined)
-                yield* Effect.orElseSucceed(workspaces.release(workspaceLease), () => undefined)
-              }),
+              Effect.andThen(localExec.release(localLease), workspaces.release(workspaceLease)),
           }
 
           return { handle, workspaceView }
@@ -951,11 +963,14 @@ export const placementLayer = (
           const missing = required.filter((facet) => !resolved.handle.facets.includes(facet))
 
           if (missing.length > 0) {
-            yield* resolved.handle.release()
+            const cleanup = yield* Effect.match(resolved.handle.release(), {
+              onFailure: (failure) => "; cleanup incomplete: " + failure.message,
+              onSuccess: () => "",
+            })
 
             return yield* Effect.fail(
               new NoEligibleProvider({
-                message: "no provider can satisfy every required facet",
+                message: "no provider can satisfy every required facet" + cleanup,
                 reason: "unmet_required_facets",
                 missingFacets: [...missing],
               }),

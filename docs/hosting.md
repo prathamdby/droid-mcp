@@ -4,6 +4,10 @@ Complete [setup](../SETUP.md) through a successful foreground HTTP check before 
 
 ## Launch configuration
 
+Set the HTTP bind host to a specific address or hostname. The listener rejects wildcard binds because it validates requests against the configured host.
+
+HTTP keys identify local callers, not upstream tenants. The configured daemon, hosted Factory, and Prem Context credentials are shared across keys on one listener. For different upstream identities, run separate instances with separate credentials and roots. `--read-only` or `DROID_MCP_READ_ONLY=true` restricts the listener to reads and will not spawn a daemon. `--no-guidance` does not relax authorization or confirmation.
+
 Keep the listener on `127.0.0.1`. Run as a non-root account that can read the checkout and has the intended access to each allowed workspace. Use the same options that passed foreground verification. Supply `DROID_MCP_KEYS` and `FACTORY_API_KEY` through the service environment or a private environment file readable by the service account (mode `0600`, in a private directory). Add provider origins only as needed. Keep secrets out of the service definition and diagnostics. Use absolute executable and checkout paths; service managers do not inherit your interactive shell's `PATH`.
 
 For Prem Context, put `FACTORY_CONTEXT_BASE_URL` in the same private environment. When the deployment requires an organization or tenant header, add one-line JSON such as `FACTORY_CONTEXT_HEADERS={"x-factory-organization":"org-..."}`. The object must contain string values only and must not set `authorization`, `cookie`, `host`, `accept`, or framing headers such as `content-type`. An invalid value stops startup with exit code 2. Treat the header values like the API key because the server redacts them but the environment file still contains them. Validation diagnostics omit offending names as well as values. Very short or tenant-like values can make Context list pages and path reads fail closed when they collide with identifiers, counters, cursors, document paths or numeric, boolean and null JSON scalars. Oversized upstream error details are omitted whole rather than clipped. A colliding write reply reports `delivery_uncertain` because the write may already have committed, and a colliding conflict continuation is stripped behind an opaque conflict message.
@@ -40,7 +44,9 @@ Keep the MCP listener private. Ask the user to approve the proxy hostname, TLS c
 
 ```caddyfile
 droid.example.com {
-    reverse_proxy /mcp 127.0.0.1:7337
+    reverse_proxy /mcp 127.0.0.1:7337 {
+        header_up Host {upstream_hostport}
+    }
 }
 ```
 

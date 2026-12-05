@@ -21,6 +21,7 @@ import {
   OperationUnverifiable,
   PeerFailure,
   TargetUnavailable,
+  decodeEmptyArguments,
 } from "../../capabilities/index.ts"
 import type {
   BoundOperation,
@@ -48,7 +49,6 @@ import {
   decodeSessionCreate,
   decodeSessionEvents,
   decodeSessionIdOnly,
-  decodeSessionList,
   decodeSessionRun,
   decodeSessionStream,
   decodeUpdateSettings,
@@ -97,7 +97,9 @@ const mapSessionRefused = (failure: SessionRefused): OperationFailure => {
 }
 
 const mapOpenFailed = (failure: OpenFailed): OperationFailure =>
-  new TargetUnavailable({ message: failure.message, code: failure.reason })
+  failure.reason === "workspace_denied"
+    ? new InvalidInput({ message: failure.message })
+    : new TargetUnavailable({ message: failure.message, code: failure.reason })
 
 const mapAdmissionRefused = (failure: AdmissionRefused): OperationFailure =>
   new OperationDenied({ message: failure.message, reason: failure.reason })
@@ -106,6 +108,8 @@ const mapCloseFailed = (failure: CloseFailed): OperationFailure =>
   new PeerFailure({ code: failure.reason, message: failure.message })
 
 const mapRunFailed = (failure: RunFailed): OperationFailure => {
+  if (failure.code === "workspace_denied") return new InvalidInput({ message: failure.message })
+
   if (failure.uncertain === true) {
     return new DeliveryUncertain({ message: failure.message })
   }
@@ -317,7 +321,7 @@ export const buildSessionOperations = (
   const sessionStream = bindOp({
     id: "session_stream",
     description:
-      "Submit a prompt to a live session. Omit delivery to wait up to waitMs and return events. detach returns immediately without an event dump; block waits until terminal or pending decision.",
+      "Run a Droid model turn on a live session. waitMs defaults to 20 s and accepts up to 300 s.",
     effect: "execute",
     replay: "no_retry",
     annotations: EXECUTE_ANNOTATIONS,
@@ -457,7 +461,7 @@ export const buildSessionOperations = (
     effect: "read",
     replay: "safe_read",
     annotations: READ_ANNOTATIONS,
-    decode: decodeSessionList,
+    decode: decodeEmptyArguments,
     target: () => sessionTarget("*"),
     demand: (): Demand => ({
       effect: "read",
@@ -474,7 +478,7 @@ export const buildSessionOperations = (
   const sessionRun = bindOp({
     id: "session_run",
     description:
-      "Create a session and execute one turn. Automatically closes on terminal return or interruption; remains live and addressable if still running.",
+      "Start a local session and run a Droid model turn. waitMs defaults to 20 s and accepts up to 300 s.",
     effect: "execute",
     replay: "no_retry",
     annotations: EXECUTE_ANNOTATIONS,
@@ -511,7 +515,7 @@ export const buildSessionOperations = (
       "Answer an outstanding permission decision on a live session. Outcomes exceeding the server autonomy ceiling are refused.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodeRespondPermission,
     target: (input) => sessionTarget(input.sessionId),
     demand: (input): Demand => ({
@@ -546,7 +550,7 @@ export const buildSessionOperations = (
     description: "Answer an outstanding question decision on a live session.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodeAnswerQuestion,
     target: (input) => sessionTarget(input.sessionId),
     demand: (): Demand => ({
@@ -578,7 +582,7 @@ export const buildSessionOperations = (
     description: "Answer an outstanding option-picker decision on a live session.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodePickOptions,
     target: (input) => sessionTarget(input.sessionId),
     demand: (): Demand => ({

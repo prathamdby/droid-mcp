@@ -41,6 +41,7 @@ import {
   SEARCH_LIMIT_MAX,
 } from "../../src/presentation/index.ts"
 import type { View } from "../../src/presentation/index.ts"
+import { bindSkillRead } from "../../src/products/private/skill-read.ts"
 import { Sessions, sessionsLayer } from "../../src/sessions/index.ts"
 import { turnsLayer } from "../../src/turns/index.ts"
 import { workspacesLayer } from "../../src/workspace/index.ts"
@@ -165,8 +166,10 @@ const buildHarness = (options?: HarnessOptions): HarnessServices => {
         const authority = yield* Authority
         const guidance = yield* Guidance
 
-        const catalog = yield* capabilities.assemble(sessions.entries())
-        const roster = buildRoster(catalog, sessions.entries())
+        const entries = [...sessions.entries(), bindSkillRead(capabilities, guidance)]
+
+        const catalog = yield* capabilities.assemble(entries)
+        const roster = buildRoster(catalog, entries)
 
         const view = createView({
           roster,
@@ -572,6 +575,10 @@ describe("mcp: protocol negotiation", () => {
 
       expect(instructions).toBe(services.presentation.instructions(services.view))
       expect(instructions).toContain("tools_search")
+      expect(instructions).toContain("Call skill_read with no topic first before session_*")
+      expect(instructions).toContain(
+        "pass topic (session-loop, prompts, delegation, tool-families)",
+      )
     } finally {
       await services.close()
     }
@@ -813,6 +820,7 @@ describe("mcp: guidance acknowledgment", () => {
 
       expect(reply.kind).toBe("result")
       expect(toolFailure(reply).code).toBe("guidance_required")
+      expect(toolFailure(reply).message).toContain("call skill_read first")
     } finally {
       await services.close()
     }
@@ -824,6 +832,93 @@ describe("mcp: guidance acknowledgment", () => {
 // ---------------------------------------------------------------------------
 
 describe("mcp: compact dispatch end-to-end", () => {
+  it("refuses malformed tools/call envelopes before looking up or running a tool", async () => {
+    const services = buildHarness()
+
+    try {
+      const { endpoint, conversation } = await Effect.runPromise(bindEndpoint(services, "alice"))
+
+      const invalid: ReadonlyArray<Schema.Json> = [
+        { name: "", arguments: {} },
+        { name: "skill_read", arguments: null },
+        { name: "skill_read", arguments: [] },
+        { name: "skill_read", _meta: [] },
+        { name: "skill_read", arguments: {}, unexpected: true },
+      ]
+
+      for (const params of invalid) {
+        const reply = await receive(endpoint, request(8, "tools/call", params))
+
+        expect(errorData(reply).code).toBe("invalid_arguments")
+      }
+
+      expect(toolFailure(await callTool(endpoint, "skill_read", { unknown: true })).code).toBe(
+        "invalid_arguments",
+      )
+      expect(hasReceipt(services, conversation)).toBe(false)
+
+      const valid = await receive(
+        endpoint,
+        request(9, "tools/call", {
+          name: "skill_read",
+          _meta: { progressToken: "local-probe" },
+        }),
+      )
+
+      expect(toolResult(valid)).toMatchObject({ uri: "skill://droid/SKILL.md" })
+      expect(hasReceipt(services, conversation)).toBe(true)
+    } finally {
+      await services.close()
+    }
+  })
+
+  it("rejects unknown keys and malformed compact controls before dispatching any batch step", async () => {
+    const services = buildHarness()
+
+    try {
+      const { endpoint } = await Effect.runPromise(bindEndpoint(services, "alice"))
+
+      const invalid: ReadonlyArray<readonly [string, Schema.Json]> = [
+        ["tools_search", { unexpected: 1 }],
+        ["tools_describe", { names: ["session_list"], unexpected: 1 }],
+        ["tools_describe", { names: ["session_list", 1] }],
+        ["tool_call", { name: "session_list", unexpected: 1 }],
+        ["tool_call", { name: "" }],
+        ["tool_call", { name: "session_list", arguments: null }],
+        ["tool_call", { name: "session_list", arguments: [] }],
+        ["tool_call", { name: "session_list", select: null }],
+        ["tool_call", { name: "session_list", maxBytes: "1" }],
+        ["tool_call", { name: "session_list", maxBytes: 1 }],
+        ["tool_call", { name: "session_list", maxBytes: 1024.5 }],
+        ["tool_call", { name: "session_list", maxBytes: 262145 }],
+        ["batch", { steps: [{ name: "session_list" }], unexpected: 1 }],
+        ["batch", { steps: [{ name: "session_list" }], maxBytes: null }],
+        ["batch", { steps: [{ name: "session_list" }], stopOnError: "no" }],
+        ["batch", { steps: [{ name: "" }] }],
+        ["batch", { steps: [{ name: "session_list", arguments: null }] }],
+        ["batch", { steps: [{ name: "session_list", arguments: [] }] }],
+        ["batch", { steps: [{ name: "session_list", select: 1 }] }],
+        ["batch", { steps: [{ name: "session_list", id: "x".repeat(121) }] }],
+        ["batch", { steps: [{ name: "session_list" }, { name: "session_list", unexpected: 1 }] }],
+        ["result_read", { ref: "missing", unexpected: 1 }],
+        ["result_read", { ref: "missing", offset: "0" }],
+        ["result_read", { ref: "missing", length: null }],
+        ["result_read", { ref: "missing", select: 1 }],
+        ["result_read", { ref: "missing", limit: 1 }],
+        ["result_read", { ref: "missing", pointer: "/x" }],
+      ]
+
+      for (const [name, args] of invalid) {
+        expect(
+          toolFailure(await callTool(endpoint, name, args)).code,
+          JSON.stringify([name, args]),
+        ).toBe("invalid_arguments")
+      }
+    } finally {
+      await services.close()
+    }
+  })
+
   it("tools_search finds operations and tools_describe returns their schemas", async () => {
     const services = buildHarness()
 
@@ -970,6 +1065,31 @@ describe("mcp: compact dispatch end-to-end", () => {
     }
   })
 
+  it("marks a completed batch step with an unreadable selection as an error with recovery", async () => {
+    const services = buildHarness()
+
+    try {
+      const { endpoint } = await Effect.runPromise(bindEndpoint(services, "alice"))
+
+      await readSkill(endpoint)
+
+      const reply = await callTool(endpoint, "batch", {
+        steps: [{ name: "session_list", select: "/absent" }],
+      })
+
+      expect(toolEnvelope(reply)).toMatchObject({
+        isError: true,
+        structuredContent: {
+          completed: 1,
+          failed: 0,
+          steps: [{ error: { code: "invalid_select", ref: expect.any(String) } }],
+        },
+      })
+    } finally {
+      await services.close()
+    }
+  })
+
   it("batch maxBytes truncates large steps into readable refs", async () => {
     const services = buildHarness()
 
@@ -1008,7 +1128,7 @@ describe("mcp: compact dispatch end-to-end", () => {
           { id: "budgeted-second", name: "session_stream", arguments: streamArguments },
         ],
         stopOnError: false,
-        maxBytes: 1,
+        maxBytes: 1_024,
       })
 
       const payload = asObject(toolResult(budgeted))
@@ -1474,9 +1594,7 @@ describe("mcp: per-caller isolation", () => {
         request(3, "resources/read", { uri: "droid://sessions/" + sessionId }),
       )
 
-      const foreignBody = asObject(parseJson(textOfResource(foreign)))
-
-      expect(foreignBody.error).toBe("session_not_found")
+      expect(foreign).toMatchObject({ kind: "error", data: { code: "session_not_found" } })
 
       // identical shape for a missing id
       const missing = await receive(
@@ -1484,9 +1602,7 @@ describe("mcp: per-caller isolation", () => {
         request(3, "resources/read", { uri: "droid://sessions/sess-missing" }),
       )
 
-      const missingBody = asObject(parseJson(textOfResource(missing)))
-
-      expect(missingBody.error).toBe(foreignBody.error)
+      expect(missing).toEqual(foreign)
 
       // Bob reading Alice's events gets session_not_found too
       const foreignEvents = await receive(
@@ -1494,9 +1610,7 @@ describe("mcp: per-caller isolation", () => {
         request(3, "resources/read", { uri: "droid://sessions/" + sessionId + "/events/0" }),
       )
 
-      const foreignEventsBody = asObject(parseJson(textOfResource(foreignEvents)))
-
-      expect(foreignEventsBody.error).toBe("session_not_found")
+      expect(foreignEvents).toEqual(foreign)
 
       // Bob calling session_events on Alice's id fails identically to missing
       const foreignCall = await callTool(bob.endpoint, "session_events", {
@@ -1518,10 +1632,17 @@ describe("mcp: per-caller isolation", () => {
     const services = buildHarness()
 
     try {
-      const alice = await Effect.runPromise(bindEndpoint(services, "alice"))
-      const bob = await Effect.runPromise(bindEndpoint(services, "bob"))
+      const alice = await Effect.runPromise(
+        bindEndpoint(services, "alice", { supportsSubscriptions: true, supportsForms: false }),
+      )
+
+      const bob = await Effect.runPromise(
+        bindEndpoint(services, "bob", { supportsSubscriptions: true, supportsForms: false }),
+      )
 
       await readSkill(alice.endpoint)
+      await receive(alice.endpoint, request(9, "resources/subscribe", { uri: "droid://sessions" }))
+      await receive(bob.endpoint, request(9, "resources/subscribe", { uri: "droid://sessions" }))
 
       const aliceNotices: Array<Schema.Json> = []
       const bobNotices: Array<Schema.Json> = []
@@ -1569,7 +1690,7 @@ describe("mcp: per-caller isolation", () => {
 
       const aliceUris = aliceNotices.map((params) => stringOf(asObject(params).uri ?? ""))
 
-      expect(aliceUris.some((uri) => uri.includes(sessionId))).toBe(true)
+      expect(aliceUris.every((uri) => uri === "droid://sessions")).toBe(true)
 
       await Effect.runPromise(Fiber.interrupt(aliceWatcher))
       await Effect.runPromise(Fiber.interrupt(bobWatcher))
@@ -1608,7 +1729,7 @@ describe("mcp: resource subscriptions", () => {
         request(6, "resources/unsubscribe", { uri: "droid://sessions" }),
       )
 
-      expect(unsubscribe.kind).toBe("result")
+      expect(unsubscribe.kind).toBe("error")
     } finally {
       await services.close()
     }

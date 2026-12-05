@@ -10,6 +10,7 @@ import type { TargetRef } from "../../caller/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
+  emptyArgumentsContract,
   checkedDecode,
   destructiveAnnotations,
   hostedOperation,
@@ -17,7 +18,6 @@ import {
   jsonOutcome,
   hostedTransport,
   readOnlyAnnotations,
-  schemaOf,
 } from "./kit.ts"
 import type { BindOperation, HostedOutcome, OperationContext } from "./kit.ts"
 import { Cursor, firstIdProblem, HostedId, openStruct, PageLimit, queryEntries } from "./wire.ts"
@@ -61,10 +61,6 @@ const SecretDeletes = Schema.Array(Schema.NonEmptyString).annotate({
 export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const emptyDecode = checkedDecode(Schema.Struct({}), "arguments must be an empty object")
-
   interface PageInput {
     readonly limit?: number
     readonly cursor?: string
@@ -75,32 +71,32 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
     cursor: Schema.optionalKey(Cursor),
   })
 
-  const pageInputJsonSchema = schemaOf({ limit: { type: "number" }, cursor: { type: "string" } })
-
   const pageQuery = (input: PageInput): ReadonlyArray<readonly [string, string]> =>
     queryEntries([
       ["limit", input.limit],
       ["cursor", input.cursor],
     ])
 
-  const listOrganizationUsers: Definition<PageInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_list_organization_users",
-    description:
-      "List the organization's members. One call returns one page; pass " +
-      "`pagination.nextCursor` as `cursor` for the next.",
-    inputSchema: pageInputJsonSchema,
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(pageInputSchema, "arguments do not match the schema"),
-    target: () => organizationTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_list_organization_users", {
-        method: "GET",
-        path: ORGANIZATION + "/users",
-        query: pageQuery(input),
-      }),
-  })
+  const listOrganizationUsers: Definition<PageInput, HostedOutcome> = hostedOperation<PageInput>(
+    ctx,
+    {
+      id: "rest_list_organization_users",
+      description:
+        "List the organization's members. One call returns one page; pass " +
+        "`pagination.nextCursor` as `cursor` for the next.",
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(pageInputSchema, "arguments do not match the schema"),
+      target: () => organizationTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_list_organization_users", {
+          method: "GET",
+          path: ORGANIZATION + "/users",
+          query: pageQuery(input),
+        }),
+    },
+  )
 
   interface InviteUserInput {
     readonly body: {
@@ -109,81 +105,82 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
     }
   }
 
-  const inviteOrganizationUser: Definition<InviteUserInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_invite_organization_user",
-    description:
-      "Invite `email` to the organization, optionally with a `role` (user by default). " +
-      "Sends an invitation email. Destructive; confirm before calling.",
-    inputSchema: schemaOf({ body: { type: "object" } }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({
-        body: Schema.Struct({
-          email: Schema.NonEmptyString,
-          role: Schema.optionalKey(Role),
+  const inviteOrganizationUser: Definition<InviteUserInput, HostedOutcome> =
+    hostedOperation<InviteUserInput>(ctx, {
+      id: "rest_invite_organization_user",
+      confirmation: { kind: "shared_impact" },
+      description:
+        "Invite `email` to the organization, optionally with a `role` (user by default). " +
+        "Sends an invitation email. Destructive; confirm before calling.",
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        Schema.Struct({
+          body: Schema.Struct({
+            email: Schema.NonEmptyString,
+            role: Schema.optionalKey(Role),
+          }),
         }),
-      }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["body.email", input.body.email]]),
-    ),
-    target: () => organizationTarget,
-    perform: (input) => {
-      const body: Schema.Json =
-        input.body.role === undefined
-          ? { email: input.body.email }
-          : { email: input.body.email, role: input.body.role }
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["body.email", input.body.email]]),
+      ),
+      target: () => organizationTarget,
+      perform: (input) => {
+        const body: Schema.Json =
+          input.body.role === undefined
+            ? { email: input.body.email }
+            : { email: input.body.email, role: input.body.role }
 
-      return jsonOutcome(transport, "rest_invite_organization_user", {
-        method: "POST",
-        path: ORGANIZATION + "/users/invite",
-        query: [],
-        body,
-      })
-    },
-  })
+        return jsonOutcome(transport, "rest_invite_organization_user", {
+          method: "POST",
+          path: ORGANIZATION + "/users/invite",
+          query: [],
+          body,
+        })
+      },
+    })
 
   interface RemoveUserInput {
     readonly email: string
   }
 
-  const removeOrganizationUser: Definition<RemoveUserInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_remove_organization_user",
-    description:
-      "Remove the member `email` from the organization; it is sent as the `email` query " +
-      "parameter. Returns { ok: true }. Destructive; confirm before calling.",
-    inputSchema: schemaOf({ email: { type: "string" } }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({ email: HostedId }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["email", input.email]]),
-    ),
-    target: () => organizationTarget,
-    perform: (input) =>
-      jsonOutcome(
-        transport,
-        "rest_remove_organization_user",
-        {
-          method: "DELETE",
-          path: ORGANIZATION + "/users",
-          query: queryEntries([["email", input.email]]),
-        },
-        { emptyResponse: true },
+  const removeOrganizationUser: Definition<RemoveUserInput, HostedOutcome> =
+    hostedOperation<RemoveUserInput>(ctx, {
+      id: "rest_remove_organization_user",
+      confirmation: { kind: "destructive" },
+      description:
+        "Remove the member `email` from the organization; it is sent as the `email` query " +
+        "parameter. Returns { ok: true }. Destructive; confirm before calling.",
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        Schema.Struct({ email: HostedId }),
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["email", input.email]]),
       ),
-  })
+      target: () => organizationTarget,
+      perform: (input) =>
+        jsonOutcome(
+          transport,
+          "rest_remove_organization_user",
+          {
+            method: "DELETE",
+            path: ORGANIZATION + "/users",
+            query: queryEntries([["email", input.email]]),
+          },
+          { emptyResponse: true },
+        ),
+    })
 
-  const getOrganizationGlobalLimit: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationGlobalLimit: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_get_organization_global_limit",
     description: "Read the global per-user credits limit of the organization.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_global_limit", {
@@ -202,10 +199,10 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   const setOrganizationGlobalLimit: Definition<SetGlobalLimitInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_set_organization_global_limit",
+      confirmation: { kind: "spending" },
       description:
         "Set the global per-user credits limit, which applies to every member without a group " +
         "or individual limit; `limit: null` removes it.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: idempotentWriteAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -223,14 +220,13 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
         }),
     })
 
-  const getOrganizationGroupLimits: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationGroupLimits: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_get_organization_group_limits",
     description: "Read the per-member credits limits mapped to directory groups.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_group_limits", {
@@ -251,13 +247,13 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   }
 
   const setOrganizationGroupLimits: Definition<SetGroupLimitsInput, HostedOutcome> =
-    hostedOperation(ctx, {
+    hostedOperation<SetGroupLimitsInput>(ctx, {
       id: "rest_set_organization_group_limits",
+      confirmation: { kind: "spending" },
       description:
         "Set the per-member credits limit of each listed directory group; it applies to every " +
         "member of the group without an individual limit, and `limit: null` unmaps the group. " +
         "Returns the updated entries and per-group errors.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: idempotentWriteAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -282,14 +278,13 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
         }),
     })
 
-  const getOrganizationUserLimits: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const getOrganizationUserLimits: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_get_organization_user_limits",
     description: "Read the global limit and the individual credits limit overrides.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => organizationTarget,
     perform: () =>
       jsonOutcome(transport, "rest_get_organization_user_limits", {
@@ -309,15 +304,14 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
     }
   }
 
-  const setOrganizationUserLimits: Definition<SetUserLimitsInput, HostedOutcome> = hostedOperation(
-    ctx,
-    {
+  const setOrganizationUserLimits: Definition<SetUserLimitsInput, HostedOutcome> =
+    hostedOperation<SetUserLimitsInput>(ctx, {
       id: "rest_set_organization_user_limits",
+      confirmation: { kind: "spending" },
       description:
         "Set an individual credits limit for each listed member, overriding group and global " +
         "limits; `limit: null` removes the override. Returns the updated entries and per-user " +
         "errors.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: idempotentWriteAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -339,21 +333,19 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
           query: [],
           body: { users: input.body.users },
         }),
-    },
-  )
+    })
 
-  const listOrganizationComputerSecrets: Definition<EmptyInput, HostedOutcome> = hostedOperation(
+  const listOrganizationComputerSecrets: Definition<void, HostedOutcome> = hostedOperation<void>(
     ctx,
     {
       id: "rest_list_organization_computer_secrets",
       description:
         "List the names of the secrets injected into the organization's computers; values " +
         "are never returned.",
-      inputSchema: schemaOf({}),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
-      decode: emptyDecode,
+      decode: emptyArgumentsContract,
       target: () => organizationTarget,
       perform: () =>
         jsonOutcome(transport, "rest_list_organization_computer_secrets", {
@@ -377,12 +369,12 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
   const updateOrganizationComputerSecrets: Definition<UpdateSecretsInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_update_organization_computer_secrets",
+      confirmation: { kind: "shared_impact" },
       description:
         "Create or replace the secrets in `upsert` and delete the keys in `delete` (both " +
         "required, either may be empty); `createOnly: true` refuses to replace. Every " +
         "organization computer receives the change. Returns the remaining secret names. " +
         "Destructive; confirm before calling.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: destructiveAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -432,7 +424,6 @@ export const organizationBinders = (ctx: OperationContext): ReadonlyArray<BindOp
       description:
         "List changes to the organization's enterprise controls, newest first. One call " +
         "returns one page; pass `pagination.nextCursor` as `cursor` for the next.",
-      inputSchema: pageInputJsonSchema,
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",

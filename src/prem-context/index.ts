@@ -26,6 +26,7 @@ import {
 } from "../context-headers/index.ts"
 import { Custody } from "../custody/index.ts"
 import { Disclosure } from "../disclosure/index.ts"
+import { parseFactoryOrigin } from "../factory-dialect/index.ts"
 import { Guidance } from "../guidance/index.ts"
 import { DEFAULT_TIMEOUT_MS } from "./private/http.ts"
 import type { FetchLike } from "./private/http.ts"
@@ -146,40 +147,16 @@ const validateOrigin = (raw: string | undefined): Effect.Effect<string, ContextO
     )
   }
 
-  const trimmed = raw.trim()
+  const origin = parseFactoryOrigin(raw)
 
-  let parsed: URL
-
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    return Effect.fail(
-      new ContextOriginMissing({
-        message: "the Context origin is not a valid URL",
-        reason: "invalid-url",
-      }),
-    )
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return Effect.fail(
-      new ContextOriginMissing({
-        message: "the Context origin must use an explicit http or https scheme",
-        reason: "invalid-scheme",
-      }),
-    )
-  }
-
-  if (parsed.host.length === 0) {
-    return Effect.fail(
-      new ContextOriginMissing({
-        message: "the Context origin must name a host",
-        reason: "missing-host",
-      }),
-    )
-  }
-
-  return Effect.succeed(parsed.origin)
+  return origin === undefined
+    ? Effect.fail(
+        new ContextOriginMissing({
+          message: "the Context origin must be bare HTTPS or loopback HTTP",
+          reason: "invalid-url",
+        }),
+      )
+    : Effect.succeed(origin)
 }
 
 // ---------------------------------------------------------------------------

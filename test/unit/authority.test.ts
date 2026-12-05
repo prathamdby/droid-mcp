@@ -94,6 +94,38 @@ describe("autonomy ordering", () => {
 })
 
 describe("decide with explicit evidence", () => {
+  it("admits reads and refuses non-read demands in read-only mode", () => {
+    expectSuccess(
+      run(
+        admitAndUse((api, caller) =>
+          Effect.gen(function* () {
+            expect(api.admission({ effect: "read" })).toBeUndefined()
+
+            const grant = yield* decide(api, caller, { effect: "read" }, explicitCeiling("high"))
+
+            expect(grant.effect).toBe("read")
+
+            for (const effect of ["write", "configure", "session_load"] as const) {
+              const admission = api.admission({ effect })
+
+              const result = yield* Effect.exit(
+                decide(api, caller, { effect }, explicitCeiling("high")),
+              )
+
+              const denied = expectFailure(result)
+
+              expect(admission).toBeInstanceOf(Denied)
+              expect(admission).toMatchObject({ reason: "read_only" })
+              expect(denied).toBeInstanceOf(Denied)
+              expect(denied).toMatchObject({ reason: "read_only" })
+            }
+          }),
+        ),
+        { maxAutonomy: "high", readOnly: true },
+      ),
+    )
+  })
+
   it("succeeds within the cap with verified: true", () => {
     const exit = run(
       admitAndUse((api, caller) =>

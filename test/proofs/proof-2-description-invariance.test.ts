@@ -39,6 +39,7 @@ import {
   presentationLayer,
 } from "../../src/presentation/index.ts"
 import { CallFailure, Presented } from "../../src/presentation/index.ts"
+import type { View } from "../../src/presentation/index.ts"
 import { Sessions, sessionsLayer } from "../../src/sessions/index.ts"
 import { Turns, turnsLayer } from "../../src/turns/index.ts"
 import { workspacesLayer } from "../../src/workspace/index.ts"
@@ -197,6 +198,7 @@ const buildServices = (daemon: FakeDaemon, sandbox: string): ProofServices => {
   const daemonOperationsLive = Layer.provideMerge(
     daemonOperationsLayer,
     Layer.mergeAll(
+      workspacesLive,
       capabilitiesLive,
       linkLive,
       dialectLayer,
@@ -359,6 +361,28 @@ const jsonOfReleased = (released: Released<"client">): Schema.Json => {
   return Option.isSome(json) ? json.value : null
 }
 
+const confirmPreview = async <A, E>(
+  invoke: (input: Schema.Json) => Promise<Exit.Exit<A, E>>,
+  input: Schema.Json,
+  jsonOf: (value: A) => Schema.Json,
+): Promise<Exit.Exit<A, E>> => {
+  const first = await invoke(input)
+
+  if (Exit.isFailure(first)) return first
+
+  const preview = Option.getOrUndefined(
+    Schema.decodeUnknownOption(
+      Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+    )(jsonOf(first.value)),
+  )
+
+  if (preview === undefined) return first
+
+  const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(input)
+
+  return invoke({ ...args, confirmToken: preview.confirmToken })
+}
+
 const adversarialText = (facts: {
   readonly id: string
   readonly family: string
@@ -467,7 +491,7 @@ const matrixRows = (sandbox: string, spaceId: string): ReadonlyArray<MatrixRow> 
   {
     label: "unverifiable-droid-load",
     id: "droid_load_session",
-    input: fixed({ sessionId: "sess-1", token: "tok-fixture" }),
+    input: fixed({ sessionId: "sess-1" }),
   },
 
   // Allowed writes and reads across every provider family. Create-style
@@ -628,24 +652,33 @@ describe("structural proof 2: replace every operation description", () => {
         const unacknowledged = admit(services, "unacknowledged")
 
         // Pre-create the context space the success rows write into.
-        const spaceRelease = await Effect.runPromise(
-          services.capabilities.invoke(baselineCatalog, acknowledged, "context_create_space", {
-            name: "proof2-space",
-            accessScope: "organization",
-          }),
+        const spaceExit = await confirmPreview(
+          (input) =>
+            Effect.runPromiseExit(
+              services.capabilities.invoke(
+                baselineCatalog,
+                acknowledged,
+                "context_create_space",
+                input,
+              ),
+            ),
+          { name: "proof2-space", accessScope: "organization" },
+          jsonOfReleased,
         )
 
-        const spaceJson = jsonOfReleased(spaceRelease)
+        if (!Exit.isSuccess(spaceExit)) throw new Error("failed to create proof Context space")
+
+        const spaceJson = jsonOfReleased(spaceExit.value)
         const spaceId = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String }))(spaceJson).id
 
         const rows = matrixRows(sandbox, spaceId)
 
         const requiresGuidanceOf = (id: string): boolean => {
-          const snapshot = baselineRoster.descriptions.find((entry) => entry.id === id)
+          const bound = allEntries.find((entry) => entry.facts.id === id)
 
-          if (snapshot === undefined) throw new Error("matrix names an uninstalled operation")
+          if (bound === undefined) throw new Error("matrix names an uninstalled operation")
 
-          return snapshot.requiresGuidance
+          return bound.facts.prerequisite !== undefined
         }
 
         const gatedIds = rows
@@ -674,7 +707,11 @@ describe("structural proof 2: replace every operation description", () => {
         }
 
         const unguidedExpectation = (row: MatrixRow): string =>
-          requiresGuidanceOf(row.id) ? "GuidanceRequired" : "ok"
+          isUnverifiableRow(row)
+            ? "authority_unverifiable"
+            : requiresGuidanceOf(row.id)
+              ? "GuidanceRequired"
+              : "ok"
 
         const invokeCases: ReadonlyArray<InvokeCase> = [
           {
@@ -783,7 +820,11 @@ describe("structural proof 2: replace every operation description", () => {
         }
 
         await runInvokeMatrix((catalog, who, id, input) =>
-          Effect.runPromiseExit(services.capabilities.invoke(catalog, who, id, input)),
+          confirmPreview(
+            (next) => Effect.runPromiseExit(services.capabilities.invoke(catalog, who, id, next)),
+            input,
+            jsonOfReleased,
+          ),
         )
 
         // Wire evidence at the daemon peer: denial rows never dispatched a
@@ -832,6 +873,8 @@ describe("structural proof 2: replace every operation description", () => {
         const presentedOutcome = (row: MatrixRow, who: Invocation): ExpectedCallOutcome => {
           const failed = (code: string): ExpectedCallOutcome => ({ kind: "fail", code })
 
+          if (isUnverifiableRow(row)) return failed("unknown_operation")
+
           if (isInvalidInputRow(row)) return failed("invalid_arguments")
 
           if (who === unacknowledged && requiresGuidanceOf(row.id)) {
@@ -840,10 +883,18 @@ describe("structural proof 2: replace every operation description", () => {
 
           if (isAutonomyRow(row)) return failed("denied")
 
-          if (isUnverifiableRow(row)) return failed("authority_unverifiable")
-
           return { kind: "presented" }
         }
+
+        const callRow = (view: View, caller: Invocation, id: string, input: Schema.Json) =>
+          confirmPreview(
+            (next) =>
+              Effect.runPromiseExit(
+                services.presentation.call(view, caller, { name: id, arguments: next }),
+              ),
+            input,
+            (presented) => (Presented.$is("Inline")(presented) ? presented.value : null),
+          )
 
         let callExecution = 0
 
@@ -854,19 +905,9 @@ describe("structural proof 2: replace every operation description", () => {
             const mutatedInput = row.input(1000 + callExecution)
             callExecution += 1
 
-            const baselineExit = await Effect.runPromiseExit(
-              services.presentation.call(baselineView, invokeCase.who, {
-                name: row.id,
-                arguments: baselineInput,
-              }),
-            )
+            const baselineExit = await callRow(baselineView, invokeCase.who, row.id, baselineInput)
 
-            const mutatedExit = await Effect.runPromiseExit(
-              services.presentation.call(mutatedView, invokeCase.who, {
-                name: row.id,
-                arguments: mutatedInput,
-              }),
-            )
+            const mutatedExit = await callRow(mutatedView, invokeCase.who, row.id, mutatedInput)
 
             const baselineFingerprint = fingerprintCallExit(baselineExit)
             const mutatedFingerprint = fingerprintCallExit(mutatedExit)

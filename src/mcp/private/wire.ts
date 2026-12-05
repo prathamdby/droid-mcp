@@ -78,22 +78,27 @@ type ToolResultWire = {
   isError?: true
 }
 
-const textToolResult = (payload: Schema.Json): Schema.Json => {
+const textToolResult = (payload: Schema.Json, isError: boolean): Schema.Json => {
   const result: ToolResultWire = {
     content: [{ type: "text", text: JSON.stringify(payload) }],
   }
+
+  if (isError) result.isError = true
 
   if (isJsonObject(payload)) result.structuredContent = payload
 
   return result
 }
 
-/** A successful MCP tool result with readable text and structured object payloads. */
-export const renderToolSuccess = (id: FrameId, payload: Schema.Json): McpReply => ({
+/** An MCP tool result that retains structured payloads even on partial failure. */
+export const renderToolResult = (id: FrameId, payload: Schema.Json, isError = false): McpReply => ({
   kind: "result",
   id,
-  result: textToolResult(payload),
+  result: textToolResult(payload, isError),
 })
+
+export const renderToolSuccess = (id: FrameId, payload: Schema.Json): McpReply =>
+  renderToolResult(id, payload)
 
 /** An execution failure inside the MCP tool result, distinct from a protocol error. */
 export const renderToolFailure = (
@@ -253,7 +258,14 @@ export const renderDiscovery = (page: DiscoveryPage): Schema.Json =>
         })
       }
 
-      return { tools: entries, unknown: [...variant.unknown] }
+      const out = {
+        tools: entries,
+        unknown: [...variant.unknown],
+      }
+
+      return variant.replacements.length === 0
+        ? out
+        : { ...out, replacements: variant.replacements }
     }),
     Match.exhaustive,
   )

@@ -4,6 +4,7 @@ import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
+import { TestClock } from "effect/testing"
 import { describe, expect, it } from "vitest"
 
 import { Authority, authorityLayer, Evidence } from "../../src/authority/index.ts"
@@ -12,7 +13,9 @@ import { Callers, callersLayer, trustedEvidence } from "../../src/caller/index.t
 import type { CallersApi, Conversation, TargetRef } from "../../src/caller/index.ts"
 import {
   Capabilities,
+  ConfirmationInvalid,
   capabilitiesLayer,
+  makeCapabilitiesLayer,
   type Definition,
   DeliveryUncertain,
   DeniedFailure,
@@ -43,6 +46,7 @@ const makeServices = (options?: {
   readonly allowUnverifiedDaemonAuthority?: boolean
   readonly guidanceRequired?: boolean
   readonly protectedValues?: ReadonlyArray<string>
+  readonly confirmationRandomBytes?: (size: number) => Uint8Array
   readonly allowedTargets?: ReadonlyArray<
     "local" | "daemon" | "hosted" | "context" | "session" | "system"
   >
@@ -57,8 +61,13 @@ const makeServices = (options?: {
 
   const guidanceLive = guidanceLayer({ required: options?.guidanceRequired })
 
+  const capabilities =
+    options?.confirmationRandomBytes === undefined
+      ? capabilitiesLayer
+      : makeCapabilitiesLayer({ confirmationRandomBytes: options.confirmationRandomBytes })
+
   const capabilitiesLive = Layer.provideMerge(
-    capabilitiesLayer,
+    capabilities,
     Layer.merge(Layer.merge(callersLive, authorityLive), Layer.merge(guidanceLive, disclosureLive)),
   )
 
@@ -248,6 +257,199 @@ const succeedWrite: Definition<WriteInput, WriteOutput>["perform"] = (_grant, in
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("operation confirmation", () => {
+  const Preview = Schema.Struct({
+    preview: Schema.Literal(true),
+    confirmToken: Schema.NonEmptyString,
+    expiresAt: Schema.Int,
+    operation: Schema.String,
+    impactKind: Schema.Literal("destructive"),
+    summary: Schema.NonEmptyString,
+    nextStep: Schema.NonEmptyString,
+  })
+
+  const fixture = (options?: Parameters<typeof makeServices>[0]) => {
+    const services = makeServices(options)
+    const alice = makeInvocation(services.callers, "alice")
+    const bob = makeInvocation(services.callers, "bob")
+    const calls: Array<WriteInput> = []
+
+    const gated = writeDefinition(
+      (_grant, input) =>
+        Effect.sync(() => {
+          calls.push(input)
+
+          return { bytesWritten: input.contents.length }
+        }),
+      {
+        prerequisite: { edition: "droid-v1" },
+        demand: () => ({ effect: "write", requestedLevel: "medium" }),
+      },
+    )
+
+    const confirmation = {
+      kind: "destructive",
+      describe: ({ path }: WriteInput) => `Overwrite ${path}`,
+    } as const
+
+    const first = services.capabilities.bind({ ...gated, confirmation })
+
+    const second = services.capabilities.bind({
+      ...gated,
+      confirmation,
+      facts: { ...gated.facts, id: "replace_file" },
+    })
+
+    const third = services.capabilities.bind(readDefinition(succeedRead("unchanged")))
+
+    const catalog = Effect.runSync(services.capabilities.assemble([first, second, third]))
+
+    const invoke = (input: Schema.Json, who = alice, operation = "write_file") =>
+      services.capabilities.invoke(catalog, who, operation, input)
+
+    const preview = (input: Schema.Json, who = alice) =>
+      invoke(input, who).pipe(
+        Effect.map((released) =>
+          Schema.decodeUnknownSync(Preview)(Option.getOrThrow(releasedJson(released))),
+        ),
+      )
+
+    return { alice, bob, calls, first, third, invoke, preview, guidance: services.guidance }
+  }
+
+  const args = { path: "example.md", contents: "new content" }
+
+  it("only advertises the token on gated operations and confirms exactly once under concurrency", async () => {
+    const { alice, calls, first, third, invoke, preview, guidance } = fixture()
+
+    deliverRoot(guidance, alice.conversation)
+    expect(first.facts.inputSchema).toMatchObject({
+      properties: { confirmToken: { type: "string", minLength: 1 } },
+    })
+    expect(third.facts.inputSchema).not.toHaveProperty(["properties", "confirmToken"])
+
+    const offer = await Effect.runPromise(preview(args))
+
+    expect(offer).toMatchObject({
+      preview: true,
+      operation: "write_file",
+      impactKind: "destructive",
+      summary: "Overwrite example.md",
+    })
+    expect(calls).toEqual([])
+
+    const confirm = {
+      contents: args.contents,
+      confirmToken: offer.confirmToken,
+      path: args.path,
+    }
+
+    const exits = await Promise.all([
+      Effect.runPromiseExit(invoke(confirm)),
+      Effect.runPromiseExit(invoke(confirm)),
+    ])
+
+    expect(exits.filter(Exit.isSuccess)).toHaveLength(1)
+    expect(exits.filter(Exit.isFailure).map(expectFailure)).toEqual([
+      expect.any(ConfirmationInvalid),
+    ])
+    expect(expectFailure(runEffect(invoke(confirm)))).toBeInstanceOf(ConfirmationInvalid)
+    expect(calls).toEqual([args])
+  })
+
+  it("rejects argument, operation and caller mismatches without an existence oracle", () => {
+    const { alice, bob, calls, guidance, invoke, preview } = fixture()
+
+    deliverRoot(guidance, alice.conversation)
+    deliverRoot(guidance, bob.conversation)
+
+    const { confirmToken } = Effect.runSync(preview(args))
+    const wrongCaller = expectFailure(runEffect(invoke({ ...args, confirmToken }, bob)))
+    const missing = expectFailure(runEffect(invoke({ ...args, confirmToken: "not-issued" }, bob)))
+
+    expect(wrongCaller).toBeInstanceOf(ConfirmationInvalid)
+    expect(wrongCaller.message).toBe(missing.message)
+    expect(
+      expectFailure(runEffect(invoke({ ...args, confirmToken }, alice, "replace_file"))),
+    ).toBeInstanceOf(ConfirmationInvalid)
+    expect(
+      expectFailure(runEffect(invoke({ ...args, contents: "changed", confirmToken }))),
+    ).toBeInstanceOf(ConfirmationInvalid)
+    expect(expectFailure(runEffect(invoke({ ...args, confirmToken: "" })))).toBeInstanceOf(
+      ConfirmationInvalid,
+    )
+    expect(
+      expectFailure(runEffect(invoke({ path: args.path, confirmToken }, alice, "read_file"))),
+    ).toBeInstanceOf(InvalidInput)
+    expect(calls).toEqual([])
+    expect(Exit.isSuccess(runEffect(invoke({ ...args, confirmToken })))).toBe(true)
+    expect(calls).toEqual([args])
+  })
+
+  it("supersedes prior offers and rejects a token at the expiry boundary", async () => {
+    const { alice, calls, guidance, invoke, preview } = fixture()
+
+    deliverRoot(guidance, alice.conversation)
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const first = yield* preview(args)
+        const second = yield* preview(args)
+
+        expect(first.confirmToken).not.toBe(second.confirmToken)
+        expect(second.expiresAt).toBe(300_000)
+
+        const superseded = yield* Effect.exit(invoke({ ...args, confirmToken: first.confirmToken }))
+
+        expect(expectFailure(superseded)).toBeInstanceOf(ConfirmationInvalid)
+        yield* TestClock.adjust("5 minutes")
+
+        const expired = yield* Effect.exit(invoke({ ...args, confirmToken: second.confirmToken }))
+
+        expect(expectFailure(expired)).toBeInstanceOf(ConfirmationInvalid)
+        expect(calls).toEqual([])
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  it("releases and redeems a preview despite protected text that can collide with tokens", async () => {
+    let callsToRandom = 0
+
+    const confirmationRandomBytes = () =>
+      new Uint8Array(32).fill(callsToRandom++ === 0 ? 0xaa : 0xbb)
+
+    const { alice, calls, guidance, invoke, preview } = fixture({
+      protectedValues: ["a"],
+      confirmationRandomBytes,
+    })
+
+    deliverRoot(guidance, alice.conversation)
+
+    const offer = await Effect.runPromise(preview(args))
+
+    expect(offer.confirmToken).toBe("bb".repeat(32))
+    expect(Exit.isSuccess(runEffect(invoke({ ...args, confirmToken: offer.confirmToken })))).toBe(
+      true,
+    )
+    expect(calls).toEqual([args])
+  })
+
+  it("refuses invalid input, missing guidance, undelegated targets and denied authority before offering", () => {
+    const { alice, calls, guidance, invoke } = fixture({ maxAutonomy: "off" })
+    const hidden = fixture({ allowedTargets: ["local"] })
+
+    expect(expectFailure(runEffect(invoke({ path: args.path })))).toBeInstanceOf(InvalidInput)
+    expect(expectFailure(runEffect(invoke(args)))._tag).toBe("GuidanceRequired")
+
+    deliverRoot(guidance, alice.conversation)
+    deliverRoot(hidden.guidance, hidden.alice.conversation)
+    expect(expectFailure(runEffect(invoke(args)))).toBeInstanceOf(DeniedFailure)
+    expect(expectFailure(runEffect(hidden.invoke(args)))._tag).toBe("OperationNotVisible")
+    expect(calls).toEqual([])
+    expect(hidden.calls).toEqual([])
+  })
+})
 
 describe("binding and assembly", () => {
   it("binds a read op and a write op with incompatible types into one catalog without casts", () => {

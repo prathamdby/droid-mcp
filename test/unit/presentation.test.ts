@@ -428,7 +428,7 @@ describe("advertise", () => {
     expect(inventory.providerKinds).toEqual(["daemon", "hosted", "context"])
   })
 
-  it("full advertises every installed operation directly and no dispatch tools", () => {
+  it("full advertises every installed operation and result recovery", () => {
     const services = makeServices()
     const who = makeInvocation(services.callers, "alice")
     const { roster } = bindFixtures(services, allFixtures)
@@ -436,7 +436,7 @@ describe("advertise", () => {
     const view = createView({ roster, profile: "full" })
     const inventory = succeed(services.presentation.advertise(view, who))
 
-    expect(inventory.toolCount).toBe(allFixtures.length)
+    expect(inventory.toolCount).toBe(allFixtures.length + 1)
     expect(inventory.operationCount).toBe(allFixtures.length)
 
     const names = inventory.tools.map((tool) => tool.name)
@@ -446,7 +446,9 @@ describe("advertise", () => {
     expect(names).not.toContain("tools_search")
     expect(names).not.toContain("tool_call")
     expect(names).not.toContain("batch")
-    expect(inventory.tools.every((tool) => tool.direct)).toBe(true)
+    expect(inventory.tools.filter((tool) => !tool.direct).map((tool) => tool.name)).toEqual([
+      "result_read",
+    ])
   })
 
   it("counts adjust automatically when an optional provider contributes nothing", () => {
@@ -743,7 +745,7 @@ describe("call", () => {
     const unservedFailure = expectFailure(unserved)
 
     if (unservedFailure instanceof CallFailure) {
-      expect(unservedFailure.message).toContain("not served")
+      expect(unservedFailure.message).toContain("no longer served")
       expect(unservedFailure.message).toContain("daemon_initialize")
     } else {
       throw new Error("expected CallFailure")
@@ -1356,6 +1358,71 @@ const batchFixtures = (services: Services, counter: { count: number }): Operatio
 }
 
 describe("batch", () => {
+  it("rejects preview tokens supplied through direct and whole-argument references", () => {
+    const services = makeServices()
+    const who = makeInvocation(services.callers, "alice")
+    const performed = { count: 0 }
+
+    const definition: Definition<Schema.Json, Schema.Json> = {
+      facts: {
+        id: "daemon_delete",
+        family: "daemon",
+        description: "Delete after confirmation.",
+        inputSchema: { type: "object" },
+        effect: "write",
+        replay: "no_retry",
+        annotations: destructiveAnnotations,
+      },
+      confirmation: { kind: "destructive" },
+      decode: (input) => Effect.succeed(input),
+      target: () => systemTarget,
+      demand: (): Demand => ({ effect: "write" }),
+      perform: () => {
+        performed.count += 1
+
+        return Effect.succeed({ deleted: true })
+      },
+      classify: (_input, output) => ({ payload: ReleasePayload.JsonValue({ value: output }) }),
+    }
+
+    const entries = [services.capabilities.bind(definition)]
+    const catalog = Effect.runSync(services.capabilities.assemble(entries))
+    const view = createView({ roster: buildRoster(catalog, entries), profile: "compact" })
+
+    const direct = expectFailure(
+      run(
+        services.presentation.batch(view, who, {
+          steps: [
+            { id: "preview", name: "daemon_delete" },
+            {
+              id: "confirm",
+              name: "daemon_delete",
+              arguments: { confirmToken: { $from: "preview", path: "/confirmToken" } },
+            },
+          ],
+        }),
+      ),
+    )
+
+    expect(direct).toBeInstanceOf(InvalidBatch)
+    expect(direct.code).toBe("invalid_reference")
+    expect(performed.count).toBe(0)
+
+    const nested = succeed(
+      services.presentation.batch(view, who, {
+        steps: [
+          { id: "preview", name: "daemon_delete" },
+          { id: "confirm", name: "daemon_delete", arguments: { $from: "preview" } },
+        ],
+      }),
+    )
+
+    expect(nested.steps[0]?.status).toBe("ok")
+    expect(nested.steps[1]?.status).toBe("failed")
+    expect(nested.steps[1]?.failure?.code).toBe("invalid_reference")
+    expect(performed.count).toBe(0)
+  })
+
   it("runs steps sequentially in order", () => {
     const services = makeServices()
     const who = makeInvocation(services.callers, "alice")
@@ -1762,8 +1829,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain("16 tools")
-    expect(text).toContain(String(allFixtures.length) + " installed operations")
+    expect(text).toMatch(/^Use Droid MCP to run and observe Factory Droid/)
     expect(text).toContain("tools_search")
     expect(text).toContain("result_read")
     expect(text).toContain("session")
@@ -1779,7 +1845,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain(String(allFixtures.length) + " direct operation tools")
+    expect(text).toContain("use result_read for any truncated ref")
     expect(text).not.toContain("tools_search")
   })
 
@@ -1790,8 +1856,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain(String(sessionFixtures.length) + " installed operations")
-    expect(text).not.toContain("daemon")
+    expect(text.split(".")[0]).not.toContain("daemon")
   })
 })
 

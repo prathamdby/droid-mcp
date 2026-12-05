@@ -10,13 +10,13 @@ import type { TargetRef } from "../../caller/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
+  emptyArgumentsContract,
   checkedDecode,
   destructiveAnnotations,
   hostedOperation,
   hostedTransport,
   jsonOutcome,
   readOnlyAnnotations,
-  schemaOf,
   writeAnnotations,
 } from "./kit.ts"
 import type { BindOperation, HostedOutcome, OperationContext } from "./kit.ts"
@@ -30,21 +30,15 @@ const ciTarget: TargetRef = { kind: "hosted", id: "ci-automations" }
 export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
-  const emptyDecode = checkedDecode(Schema.Struct({}), "arguments must be an empty object")
-
-  const scanCiRepositories: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const scanCiRepositories: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_scan_ci_repositories",
     description:
       "Scan the connected repositories and report their Factory CI workflow configuration. " +
-      "Upstream does not publish this operation's request or response fields, so `query` is " +
-      "forwarded as given and its shape is unverified.",
-    inputSchema: schemaOf({}),
+      "Takes no arguments and sends no query parameters.",
     annotations: writeAnnotations,
     effect: "write",
     replay: "no_retry",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_scan_ci_repositories", {
@@ -54,17 +48,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRepositories: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRepositories: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_repositories",
-    description:
-      "List the repositories eligible for Factory CI automation. Upstream does not publish " +
-      "this operation's request or response fields, so `query` is forwarded as given and its " +
-      "shape is unverified.",
-    inputSchema: schemaOf({}),
+    description: "List the repositories eligible for Factory CI automation. Takes no arguments.",
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_repositories", {
@@ -74,17 +64,14 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRepositoryOwners: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRepositoryOwners: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_repository_owners",
     description:
-      "List the repository owners available when configuring Factory CI automation. Upstream " +
-      "does not publish this operation's request or response fields, so `query` is forwarded " +
-      "as given and its shape is unverified.",
-    inputSchema: schemaOf({}),
+      "List the repository owners available when configuring Factory CI automation. Takes no arguments.",
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_repository_owners", {
@@ -94,16 +81,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiJobs: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listCiJobs: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_jobs",
-    description:
-      "List the organization's CI automation jobs. Upstream does not publish this operation's " +
-      "request or response fields, so `query` is forwarded as given and its shape is unverified.",
-    inputSchema: schemaOf({}),
+    description: "List the organization's CI automation jobs. Takes no arguments.",
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_jobs", {
@@ -113,17 +97,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRuns: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRuns: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_runs",
-    description:
-      "List GitHub Actions runs of the CI automation workflows. Upstream does not publish " +
-      "this operation's request or response fields, so `query` is forwarded as given and its " +
-      "shape is unverified.",
-    inputSchema: schemaOf({}),
+    description: "List GitHub Actions runs of the CI automation workflows. Takes no arguments.",
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: emptyDecode,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_runs", {
@@ -133,34 +113,31 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  interface EditWorkflowInput {
-    readonly body?: Readonly<Record<string, Schema.Json>>
-  }
+  const editWorkflowInput = Schema.Struct({ body: Schema.optionalKey(JsonBody) })
 
-  const editCiWorkflow: Definition<EditWorkflowInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_edit_ci_workflow",
-    description:
-      "Create, update, or delete a repository's CI workflow by opening a pull request " +
-      "upstream. Destructive; confirm before calling. Upstream does not publish this " +
-      "operation's request or response fields, so `body` and `query` are forwarded as given " +
-      "and their shapes are unverified.",
-    inputSchema: schemaOf({ body: { type: "object" } }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({ body: Schema.optionalKey(JsonBody) }),
-      "arguments do not match the schema",
-    ),
-    target: () => ciTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_edit_ci_workflow", {
-        method: "POST",
-        path: CI + "/edit",
-        query: [],
-        body: input.body,
-      }),
-  })
+  const editCiWorkflow: Definition<typeof editWorkflowInput.Type, HostedOutcome> = hostedOperation(
+    ctx,
+    {
+      id: "rest_edit_ci_workflow",
+      confirmation: { kind: "shared_impact" },
+      description:
+        "Create, update, or delete a repository's CI workflow by opening a pull request " +
+        "upstream. Destructive; confirm before calling. The optional `body` object is sent as " +
+        "JSON; its upstream fields are unverified. No query parameters are accepted.",
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(editWorkflowInput, "arguments do not match the schema"),
+      target: () => ciTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_edit_ci_workflow", {
+          method: "POST",
+          path: CI + "/edit",
+          query: [],
+          body: input.body,
+        }),
+    },
+  )
 
   return [
     binderOf(scanCiRepositories),

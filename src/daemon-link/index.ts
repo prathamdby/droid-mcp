@@ -106,6 +106,7 @@ export class PeerRejected extends Schema.TaggedError<PeerRejected>()("PeerReject
   method: Schema.optional(Schema.String),
   detail: Schema.optional(Schema.String),
   protocolMismatch: Schema.optional(Schema.String),
+  protocolVersion: Schema.optional(Schema.String),
 }) {}
 
 /**
@@ -139,6 +140,7 @@ export class ProbeUnavailable extends Schema.TaggedError<ProbeUnavailable>()("Pr
 // ---------------------------------------------------------------------------
 
 export interface DaemonLinkOptions {
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>
   /** Existing daemon endpoint. When nothing listens there and `spawn` is set, a daemon is spawned on first use. */
   readonly endpoint?: {
     readonly socketPath?: string
@@ -177,6 +179,7 @@ export interface DaemonLinkOptions {
 // ---------------------------------------------------------------------------
 
 export interface DaemonLinkService {
+  readonly sharesHostFilesystem: boolean
   readonly exchange: <I, O>(
     binding: Binding<I, O>,
     args: I,
@@ -368,6 +371,7 @@ export const daemonLinkLayer = (
           spawnManaged({
             command: options.spawn.command,
             args: options.spawn.args,
+            env: options.baseEnv ?? {},
             endpoint,
             startTimeoutMs,
             socketPollMs,
@@ -717,6 +721,7 @@ export const daemonLinkLayer = (
               message: "the daemon rejected the request",
               code: outcome.code,
               method: binding.method,
+              protocolVersion: link.protocolVersion,
               detail,
             }
 
@@ -904,6 +909,13 @@ export const daemonLinkLayer = (
           return yield* Effect.die(new Error("unreachable attempt state"))
         })
 
-      return { exchange, probeExisting, health }
+      const host = endpoint.host?.toLowerCase()
+
+      const sharesHostFilesystem =
+        endpoint.socketPath !== undefined ||
+        host === undefined ||
+        ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)
+
+      return { exchange, probeExisting, health, sharesHostFilesystem }
     }),
   )

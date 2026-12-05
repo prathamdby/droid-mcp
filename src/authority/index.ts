@@ -147,6 +147,10 @@ export class AuthorityUnverifiable extends Schema.TaggedError<AuthorityUnverifia
 // ---------------------------------------------------------------------------
 
 export interface AuthorityApi {
+  readonly admission: (
+    demand: Demand,
+    evidence?: Evidence,
+  ) => Denied | AuthorityUnverifiable | undefined
   readonly decide: (
     caller: Caller,
     target: TargetRef,
@@ -166,6 +170,7 @@ export class Authority extends Context.Service<Authority, AuthorityApi>()(
 ) {}
 
 export type AuthorityOptions = {
+  readonly readOnly?: boolean
   /** Hard cap on autonomy for every decision this instance makes. */
   readonly maxAutonomy: AutonomyLevel
   /**
@@ -185,7 +190,7 @@ const denyKnownExcess = (ceiling: AutonomyLevel, demand: Demand): Effect.Effect<
   if (demand.requestedLevel !== undefined && !autonomyWithinCap(demand.requestedLevel, ceiling)) {
     return Effect.fail(
       new Denied({
-        message: "requested autonomy exceeds the effective ceiling",
+        message: "requested autonomy exceeds the effective --max-autonomy ceiling",
         requestedLevel: demand.requestedLevel,
         ceiling,
         reason: "requested_level_exceeds_ceiling",
@@ -243,8 +248,51 @@ export const authorityLayer = (options: AuthorityOptions): Layer.Layer<Authority
   const allowUnverified = options.allowUnverifiedDaemonAuthority ?? false
 
   return Layer.sync(Authority, () => {
-    const decide: AuthorityApi["decide"] = (caller, target, demand, evidence) =>
-      Evidence.$match(evidence, {
+    const unverifiable = (demand: Demand, reason: string) =>
+      new AuthorityUnverifiable({
+        message: "effective authority cannot be proven for this operation; refusing to dispatch",
+        reason,
+        operation: demand.operation,
+      })
+
+    const admission: AuthorityApi["admission"] = (demand, evidence) => {
+      if (options.readOnly === true && demand.effect !== "read") {
+        return new Denied({
+          message: "the server is in --read-only mode",
+          ceiling: maxAutonomy,
+          reason: "read_only",
+        })
+      }
+
+      const unproven =
+        evidence !== undefined && Evidence.$is("Unprovable")(evidence) ? evidence.reason : undefined
+
+      if (
+        !allowUnverified &&
+        (unproven !== undefined ||
+          demand.effect === "session_load" ||
+          demand.effect === "queued_work")
+      ) {
+        return unverifiable(
+          demand,
+          unproven ?? "the operation runs under authority the server cannot narrow",
+        )
+      }
+
+      return undefined
+    }
+
+    const decide: AuthorityApi["decide"] = (caller, target, demand, evidence) => {
+      const refusal = admission(demand, evidence)
+
+      if (refusal !== undefined) {
+        return Effect.andThen(
+          denyKnownExcess(minLevel(maxAutonomy, evidence.ceiling), demand),
+          Effect.fail(refusal),
+        )
+      }
+
+      return Evidence.$match(evidence, {
         Explicit: (variant) => {
           const ceiling = minLevel(maxAutonomy, variant.ceiling)
           const skip = demand.skipPermissionsUnsafe ?? variant.skipPermissionsUnsafe
@@ -285,32 +333,20 @@ export const authorityLayer = (options: AuthorityOptions): Layer.Layer<Authority
         Unprovable: (variant) => {
           const ceiling = minLevel(maxAutonomy, variant.ceiling)
 
-          return Effect.flatMap(denyKnownExcess(ceiling, demand), () => {
-            if (!allowUnverified) {
-              return Effect.fail(
-                new AuthorityUnverifiable({
-                  message:
-                    "effective authority cannot be proven for this operation; refusing to dispatch",
-                  reason: variant.reason,
-                  operation: demand.operation,
-                }),
-              )
-            }
-
-            return Effect.succeed(
-              makeGrant(
-                caller,
-                target,
-                demand.effect,
-                ceiling,
-                ceiling,
-                skipEffective(ceiling, demand.skipPermissionsUnsafe),
-                false,
-              ),
-            )
-          })
+          return Effect.map(denyKnownExcess(ceiling, demand), () =>
+            makeGrant(
+              caller,
+              target,
+              demand.effect,
+              ceiling,
+              ceiling,
+              skipEffective(ceiling, demand.skipPermissionsUnsafe),
+              false,
+            ),
+          )
         },
       })
+    }
 
     const restrict: AuthorityApi["restrict"] = (grant, demand) =>
       Effect.suspend(() => {
@@ -371,6 +407,6 @@ export const authorityLayer = (options: AuthorityOptions): Layer.Layer<Authority
 
     const ceiling = (): AutonomyLevel => maxAutonomy
 
-    return { decide, restrict, allows, ceiling }
+    return { admission, decide, restrict, allows, ceiling }
   })
 }

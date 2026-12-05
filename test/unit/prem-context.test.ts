@@ -164,6 +164,7 @@ const recordsOf = (exit: InvokeExit) => {
 }
 
 interface Harness {
+  readonly api: FakeContextApi
   readonly services: Services
   readonly catalog: Catalog
   readonly who: Invocation
@@ -190,7 +191,7 @@ const makeHarness = async (
   const catalog = await Effect.runPromise(services.capabilities.assemble(entries))
   const who = makeInvocation(services.callers, "operator")
 
-  return { services, catalog, who }
+  return { api, services, catalog, who }
 }
 
 const invoke = (harness: Harness, id: string, input: Schema.Json): Promise<InvokeExit> =>
@@ -198,8 +199,37 @@ const invoke = (harness: Harness, id: string, input: Schema.Json): Promise<Invok
     harness.services.capabilities.invoke(harness.catalog, harness.who, id, input),
   )
 
-const invokeJson = async (harness: Harness, id: string, input: Schema.Json): Promise<Schema.Json> =>
-  jsonOf(await invoke(harness, id, input))
+const invokeJson = async (
+  harness: Harness,
+  id: string,
+  input: Schema.Json,
+): Promise<Schema.Json> => {
+  const description = await Effect.runPromise(
+    harness.services.capabilities.describe(harness.catalog, harness.who, id),
+  )
+
+  const properties = description.inputSchema["properties"]
+  const object = Schema.Record(Schema.String, Schema.Json)
+  const gated = Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken")
+  const first = await invoke(harness, id, input)
+
+  if (!gated) return jsonOf(first)
+
+  const before = harness.api.requests.length
+
+  const preview = Schema.decodeUnknownSync(
+    Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+  )(jsonOf(first))
+
+  expect(harness.api.requests).toHaveLength(before)
+
+  return jsonOf(
+    await invoke(harness, id, {
+      ...Schema.decodeUnknownSync(object)(input),
+      confirmToken: preview.confirmToken,
+    }),
+  )
+}
 
 // ---------------------------------------------------------------------------
 // Reply extraction schemas: tests decode, they never assert
@@ -299,6 +329,7 @@ describe("prem-context", () => {
       const invalidHeaders: ReadonlyArray<Readonly<Record<string, string>>> = [
         { "bad name": secret },
         { "x-tenant": secret + "\r\nX-Evil: 1" },
+        { "x-tenant": secret + "\nline" },
         { "X-Tenant": secret, "x-tenant": secret },
         Object.fromEntries([["__proto__", secret]]),
       ]
@@ -362,6 +393,29 @@ describe("prem-context", () => {
   })
 
   describe("binding and assembly", () => {
+    it("advertises the document write's required fields from its decoder", async () => {
+      const harness = await makeHarness(api)
+
+      const description = await Effect.runPromise(
+        harness.services.capabilities.describe(
+          harness.catalog,
+          harness.who,
+          "context_create_document",
+        ),
+      )
+
+      expect(description.inputSchema).toMatchObject({
+        additionalProperties: false,
+        required: ["spaceId", "path"],
+        properties: { body: { type: "string" }, fileId: { type: "string" } },
+      })
+      expect(
+        expectFailure(await invoke(harness, "context_create_document", { spaceId: "space-1" }))
+          ._tag,
+      ).toBe("InvalidInput")
+      expect(api.requests).toHaveLength(0)
+    })
+
     it("binds all eighteen context operations cleanly into one catalog", async () => {
       const harness = await makeHarness(api)
 
@@ -396,8 +450,21 @@ describe("prem-context", () => {
         ].sort(),
       )
 
+      const gated = new Set([
+        "context_create_space",
+        "context_delete_document",
+        "context_delete_file",
+      ])
+
+      const object = Schema.Record(Schema.String, Schema.Json)
+
       for (const entry of available) {
         expect(entry.family).toBe("context")
+
+        const properties = entry.inputSchema["properties"]
+        const confirms = Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken")
+
+        expect(confirms, entry.id).toBe(gated.has(entry.id))
       }
     })
   })
@@ -1204,6 +1271,23 @@ describe("prem-context", () => {
   })
 
   describe("input validation", () => {
+    it("refuses unknown control keys before a Context request", async () => {
+      const harness = await makeHarness(api)
+      const before = api.requests.length
+
+      for (const [operation, args] of [
+        ["context_list_spaces", { unexpected: true }],
+        [
+          "context_create_document",
+          { spaceId: contextUuid(1), path: "a.md", body: "x", unexpected: true },
+        ],
+      ] as const) {
+        expect(expectFailure(await invoke(harness, operation, args))._tag).toBe("InvalidInput")
+      }
+
+      expect(api.requests).toHaveLength(before)
+    })
+
     it("rejects path traversal and malformed ids with InvalidInput before any request", async () => {
       const harness = await makeHarness(api)
       const before = api.requests.length

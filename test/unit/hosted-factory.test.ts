@@ -186,6 +186,31 @@ const invokeJson = (
   input: Schema.Json,
 ) => services.capabilities.invoke(catalog, who, id, input)
 
+const ConfirmationPreview = Schema.Struct({
+  preview: Schema.Literal(true),
+  confirmToken: Schema.NonEmptyString,
+})
+
+const invokeConfirmed = (
+  services: ReturnType<typeof makeServices>,
+  catalog: Parameters<typeof services.capabilities.invoke>[0],
+  who: Invocation,
+  id: string,
+  input: Readonly<Record<string, Schema.Json>>,
+) =>
+  Effect.gen(function* () {
+    const before = api.requests.length
+    const released = yield* invokeJson(services, catalog, who, id, input)
+    const preview = Schema.decodeUnknownSync(ConfirmationPreview)(jsonOf(released))
+
+    expect(api.requests).toHaveLength(before)
+
+    return yield* invokeJson(services, catalog, who, id, {
+      ...input,
+      confirmToken: preview.confirmToken,
+    })
+  })
+
 // ---------------------------------------------------------------------------
 // Fake API lifecycle
 // ---------------------------------------------------------------------------
@@ -260,7 +285,7 @@ describe("hosted installation validation", () => {
     expect(error).toBeInstanceOf(HostedUnavailable)
 
     if (error instanceof HostedUnavailable) {
-      expect(error.reason).toBe("invalid-scheme")
+      expect(error.reason).toBe("invalid-origin")
     }
   })
 
@@ -407,6 +432,56 @@ describe("operation binding coverage", () => {
     expect(Exit.isSuccess(exit)).toBe(true)
   })
 
+  it("requires preview and confirmation for every consequential hosted mutation", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+
+    const who = makeInvocation(services.callers, "confirmation-schema")
+
+    const descriptions = expectSuccess(
+      await runEffect(services.capabilities.available(catalog, who)),
+    )
+
+    const required = [
+      "rest_delete_remote_session",
+      "rest_delete_wiki_run",
+      "rest_delete_computer",
+      "rest_delete_environment",
+      "rest_delete_service_account",
+      "rest_revoke_service_account_api_key",
+      "rest_set_billing_overage_preference",
+      "rest_set_organization_global_limit",
+      "rest_set_organization_group_limits",
+      "rest_set_organization_user_limits",
+      "rest_invite_organization_user",
+      "rest_remove_organization_user",
+      "rest_update_organization_computer_secrets",
+      "rest_create_computer",
+      "rest_bulk_create_computers",
+      "rest_create_environment",
+      "rest_create_service_account",
+      "rest_create_service_account_api_key",
+      "rest_rotate_service_account_api_key",
+      "rest_create_wiki_run",
+      "rest_update_wiki_privacy",
+      "rest_edit_ci_workflow",
+      "rest_create_remote_session",
+      "rest_update_remote_session",
+      "rest_refresh_computer",
+    ]
+
+    const object = Schema.Record(Schema.String, Schema.Json)
+
+    for (const id of required) {
+      const schema = descriptions.find((description) => description.id === id)?.inputSchema
+      const properties = schema?.["properties"]
+
+      expect(Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken"), id).toBe(
+        true,
+      )
+    }
+  })
+
   it("advertises the nested wiki search and file upload inputs", async () => {
     const services = makeServices()
     const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
@@ -436,6 +511,36 @@ describe("operation binding coverage", () => {
         },
         query: { type: "object" },
       },
+    })
+  })
+
+  it("advertises and previews the required remote session computer from the strict codec", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+    const who = makeInvocation(services.callers, "preview-schema")
+
+    const info = await Effect.runPromise(
+      services.capabilities.describe(catalog, who, "rest_create_remote_session"),
+    )
+
+    const bad = await runEffect(
+      invokeJson(services, catalog, who, "rest_create_remote_session", { body: {} }),
+    )
+
+    const preview = await runEffect(
+      invokeJson(services, catalog, who, "rest_create_remote_session", {
+        body: { computerId: "compute-42" },
+      }),
+    )
+
+    expect(info.inputSchema).toMatchObject({
+      required: ["body"],
+      properties: { body: { required: ["computerId"], additionalProperties: false } },
+    })
+    expect(expectFailure(bad)._tag).toBe("InvalidInput")
+    expect(jsonOf(expectSuccess(preview))).toMatchObject({
+      preview: true,
+      target: { fields: { "body.computerId": "compute-42" } },
     })
   })
 
@@ -639,7 +744,16 @@ describe("end-to-end invocation against the fake hosted API", () => {
     id: string,
     input: Schema.Json,
   ): Promise<Schema.Json> => {
-    const released = expectSuccess(await runEffect(invokeJson(services, catalog, who, id, input)))
+    const description = await Effect.runPromise(services.capabilities.describe(catalog, who, id))
+    const properties = description.inputSchema["properties"]
+    const object = Schema.Record(Schema.String, Schema.Json)
+    const gated = Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken")
+
+    const operation = gated
+      ? invokeConfirmed(services, catalog, who, id, Schema.decodeUnknownSync(object)(input))
+      : invokeJson(services, catalog, who, id, input)
+
+    const released = expectSuccess(await runEffect(operation))
 
     return jsonOf(released)
   }
@@ -707,7 +821,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(updated).toMatchObject({ name: "renamed" })
 
     const restartedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_restart_computer", { computerId }),
+      invokeConfirmed(services, catalog, who, "rest_restart_computer", { computerId }),
     )
 
     const restartedReleased = expectSuccess(restartedExit)
@@ -715,7 +829,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(restartedReleased.payload).toEqual(ReleasePayload.Empty())
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_computer", { computerId }),
+      invokeConfirmed(services, catalog, who, "rest_delete_computer", { computerId }),
     )
 
     const deletedReleased = expectSuccess(deletedExit)
@@ -746,7 +860,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     const buildId = createdEnv.buildId
 
     const cancelledExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_cancel_environment_build", {
+      invokeConfirmed(services, catalog, who, "rest_cancel_environment_build", {
         environmentId,
         buildId,
       }),
@@ -788,7 +902,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(messages).toMatchObject({ messages: expect.any(Array) })
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_remote_session", { sessionId }),
+      invokeConfirmed(services, catalog, who, "rest_delete_remote_session", { sessionId }),
     )
 
     expect(Exit.isSuccess(deletedExit)).toBe(true)
@@ -806,7 +920,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(created).toBeDefined()
 
     const deletedExit = await runEffect(
-      invokeJson(services, catalog, who, "rest_delete_wiki_run", { wikiRunId: "w-1" }),
+      invokeConfirmed(services, catalog, who, "rest_delete_wiki_run", { wikiRunId: "w-1" }),
     )
 
     expect(Exit.isSuccess(deletedExit)).toBe(true)
@@ -926,6 +1040,31 @@ describe("end-to-end invocation against the fake hosted API", () => {
     expect(api.requests).toHaveLength(0)
   })
 
+  it("refuses unknown CI and billing control keys before any request", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+    const who = makeInvocation(services.callers, "strict-input")
+
+    for (const [operation, args] of [
+      ["rest_list_ci_jobs", { query: { page: 2 } }],
+      ["rest_scan_ci_repositories", { query: { page: 2 } }],
+      ["rest_edit_ci_workflow", { body: { repoUrl: "example" }, query: { page: 2 } }],
+      [
+        "rest_set_billing_overage_preference",
+        { body: { overagePreference: "extraUsage", unknown: true } },
+      ],
+      ["rest_update_computer", { computerId: "c-1", body: { name: "mine" }, unknown: true }],
+    ] as const) {
+      const failure = expectFailure(
+        await runEffect(invokeJson(services, catalog, who, operation, args)),
+      )
+
+      expect(failure).toBeInstanceOf(InvalidInput)
+    }
+
+    expect(api.requests).toHaveLength(0)
+  })
+
   it("edits a ci workflow", async () => {
     const services = makeServices()
     const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
@@ -990,7 +1129,7 @@ describe("end-to-end invocation against the fake hosted API", () => {
 
     if (minted !== undefined) {
       const revokedExit = await runEffect(
-        invokeJson(services, catalog, who, "rest_revoke_service_account_api_key", {
+        invokeConfirmed(services, catalog, who, "rest_revoke_service_account_api_key", {
           serviceAccountId: "sa-1",
           keyId: minted.id,
         }),
@@ -1064,7 +1203,7 @@ describe("absent, empty and null result preservation", () => {
 
     const released = expectSuccess(
       await runEffect(
-        invokeJson(services, catalog, who, "rest_delete_computer", { computerId: "c-1" }),
+        invokeConfirmed(services, catalog, who, "rest_delete_computer", { computerId: "c-1" }),
       ),
     )
 
@@ -1143,7 +1282,7 @@ describe("bound failure vocabulary", () => {
     })
 
     const rejected = await runEffect(
-      invokeJson(services, catalog, who, "rest_create_computer", { name: "valid-name" }),
+      invokeConfirmed(services, catalog, who, "rest_create_computer", { name: "valid-name" }),
     )
 
     const error = expectFailure(rejected)
@@ -1181,7 +1320,7 @@ describe("bound failure vocabulary", () => {
     const before = api.requests.length
 
     const exit = await Effect.runPromiseExit(
-      invokeJson(services, catalog, who, "rest_create_computer", { name: "slow" }),
+      invokeConfirmed(services, catalog, who, "rest_create_computer", { name: "slow" }),
     )
 
     const error = expectFailure(exit)
@@ -1240,7 +1379,7 @@ describe("request secret and minted value classification", () => {
     }))
 
     const exit = await runEffect(
-      invokeJson(services, catalog, who, "rest_update_organization_computer_secrets", {
+      invokeConfirmed(services, catalog, who, "rest_update_organization_computer_secrets", {
         body: {
           upsert: [{ key: "NEW_KEY", value: secretValue }],
           delete: [],
@@ -1267,7 +1406,7 @@ describe("request secret and minted value classification", () => {
 
     const released = expectSuccess(
       await runEffect(
-        invokeJson(services, catalog, who, "rest_create_service_account_api_key", {
+        invokeConfirmed(services, catalog, who, "rest_create_service_account_api_key", {
           serviceAccountId: "sa-1",
           body: { name: "minted-test" },
         }),
@@ -1381,7 +1520,6 @@ describe("path segment encoding", () => {
     const sent: Array<string> = []
 
     const transport: HostedTransport = {
-      secretValues: () => Effect.succeed([]),
       send: (request) => {
         sent.push(request.path)
 
@@ -1399,5 +1537,153 @@ describe("path segment encoding", () => {
 
     expect(sent).toEqual([])
     expect(failure).toBeInstanceOf(InvalidInput)
+  })
+})
+
+describe("hosted disclosure before representation changes", () => {
+  it("protects the normalized values used on the wire", async () => {
+    const services = makeServices()
+    const extra = "synthetic-hosted-credential"
+
+    const site = installation(api, {
+      headers: {
+        "X-Test": " " + extra + " ",
+        Authorization: "unused",
+        Cookie: "unused",
+        Host: "unused",
+      },
+      credential: () => Effect.succeed(" " + CREDENTIAL + " "),
+      fetch: async (_url, request) => {
+        expect(request.headers["authorization"]).toBe("Bearer " + CREDENTIAL)
+        expect(request.headers["x-test"]).toBe(extra)
+        expect(request.headers).not.toHaveProperty("cookie")
+        expect(request.headers).not.toHaveProperty("host")
+
+        return Response.json({ echo: CREDENTIAL + " " + extra })
+      },
+    })
+
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, site)))
+    const who = makeInvocation(services.callers, "normalized-secrets")
+
+    const result = await runEffect(invokeJson(services, catalog, who, "rest_list_computers", {}))
+
+    expect(jsonOf(expectSuccess(result))).toMatchObject({ echo: "[REDACTED] [REDACTED]" })
+  })
+
+  const invalidHeaders: ReadonlyArray<{
+    readonly headers: Readonly<Record<string, string>>
+    readonly reason: string
+  }> = [
+    { headers: { "x-test": "fixture\nvalue" }, reason: "invalid-value" },
+    { headers: { "X-Test": "fixture", "x-test": "different" }, reason: "duplicate-name" },
+  ]
+
+  it.each(invalidHeaders)(
+    "refuses $reason before binding hosted operations",
+    async ({ headers, reason }) => {
+      const services = makeServices()
+      const calls: string[] = []
+
+      const site = installation(api, {
+        headers,
+        fetch: async (url) => {
+          calls.push(url)
+
+          return Response.json({})
+        },
+      })
+
+      const failure = expectFailure(await runEffect(bindCatalog(services, site)))
+
+      expect(failure).toBeInstanceOf(HostedUnavailable)
+      expect(failure).toHaveProperty("reason", reason)
+      expect(JSON.stringify(failure)).not.toMatch(/x-test|fixture/i)
+      expect(calls).toEqual([])
+    },
+  )
+
+  it("refuses binary bytes carrying the request credential before base64 encoding", async () => {
+    const services = makeServices()
+    const bytes = "binary:" + CREDENTIAL
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              new Response(bytes, { headers: { "content-type": "application/zip" } }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "binary-disclosure")
+
+    const failure = expectFailure(
+      await runEffect(
+        invokeJson(services, catalog, who, "rest_export_wiki_run", { wikiRunId: "archive" }),
+      ),
+    )
+
+    expect(failure).toMatchObject({ code: "protected_bytes" })
+    expect(JSON.stringify(failure)).not.toContain(CREDENTIAL)
+    expect(JSON.stringify(failure)).not.toContain(Buffer.from(bytes).toString("base64"))
+  })
+
+  it("keeps the binary envelope for clean bytes", async () => {
+    const services = makeServices()
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              new Response("clean", { headers: { "content-type": "application/zip" } }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "clean-binary")
+
+    const released = expectSuccess(
+      await runEffect(
+        invokeJson(services, catalog, who, "rest_export_wiki_run", { wikiRunId: "archive" }),
+      ),
+    )
+
+    expect(jsonOf(released)).toEqual({
+      encoding: "base64",
+      contentType: "application/zip",
+      sizeBytes: 5,
+      data: "Y2xlYW4=",
+    })
+  })
+
+  it("omits oversized error detail whole even if the credential straddles the cap", async () => {
+    const services = makeServices()
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              Response.json({ detail: "x".repeat(497) + CREDENTIAL }, { status: 400 }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "detail-boundary")
+
+    const failure = expectFailure(
+      await runEffect(invokeJson(services, catalog, who, "rest_list_computers", {})),
+    )
+
+    expect(failure.message).toBe("rest_list_computers was rejected by the hosted API (HTTP 400)")
   })
 })

@@ -4,17 +4,13 @@
  * never probed with `Reflect.get` — so every read carries checked evidence.
  */
 import * as Option from "effect/Option"
-import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 
-import { OPERATION_FAMILIES } from "../../capabilities/index.ts"
-import { SEARCH_LIMIT_MAX } from "../../presentation/index.ts"
-import type { DiscoveryQuery } from "../../presentation/index.ts"
+import { isArgumentObject, strictArgumentOptions } from "../../capabilities/index.ts"
 
 export type JsonObject = { readonly [key: string]: Schema.Json }
 
-export const isJsonObject = (value: Schema.Json): value is JsonObject =>
-  value !== null && !Array.isArray(value) && value instanceof Object
+export const isJsonObject = isArgumentObject
 
 /** The fields of an encoded session turn payload this module reads. */
 const SessionTurnPayloadSchema = Schema.Struct({
@@ -77,10 +73,14 @@ export const readOutstandingDecision = (value: Schema.Json): OutstandingDecision
 }
 
 /** The `tools/call` params envelope. */
-const ToolCallParamsSchema = Schema.Struct({
-  name: Schema.String,
-  arguments: Schema.optionalKey(Schema.Json),
-})
+const decodeToolCallParams = Schema.decodeUnknownOption(
+  Schema.Struct({
+    name: Schema.NonEmptyString,
+    arguments: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
+    _meta: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
+  }),
+  strictArgumentOptions,
+)
 
 export interface ToolCallParams {
   readonly name: string
@@ -90,7 +90,7 @@ export interface ToolCallParams {
 export const readToolCallParams = (value: Schema.Json): ToolCallParams | undefined => {
   if (!isJsonObject(value)) return undefined
 
-  const decoded = Schema.decodeUnknownOption(ToolCallParamsSchema)(value)
+  const decoded = decodeToolCallParams(value)
 
   if (Option.isNone(decoded)) return undefined
 
@@ -110,105 +110,4 @@ export const readStreamDelivery = (value: Schema.Json): "detach" | "block" | und
   if (Option.isNone(decoded)) return undefined
 
   return decoded.value.delivery
-}
-
-/** The filter fields of `tools_search` arguments. */
-const SearchArgumentsSchema = Schema.Struct({
-  query: Schema.optionalKey(Schema.String),
-  family: Schema.optionalKey(Schema.Literals(OPERATION_FAMILIES)),
-  readOnly: Schema.optionalKey(Schema.Boolean),
-  limit: Schema.optionalKey(
-    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: SEARCH_LIMIT_MAX })),
-  ),
-  offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-})
-
-/** Decodes the complete `tools_search` filter object, rejecting invalid values. */
-export const readSearchArguments = (value: Schema.Json): DiscoveryQuery | undefined => {
-  if (!isJsonObject(value)) return undefined
-
-  const decoded = Schema.decodeUnknownOption(SearchArgumentsSchema)(value)
-
-  if (Option.isNone(decoded)) return undefined
-
-  return decoded.value
-}
-
-/** One batch step's wire shape inside `batch` arguments. */
-const BatchStepSchema = Schema.Struct({
-  id: Schema.optionalKey(Schema.String),
-  name: Schema.String,
-  arguments: Schema.optionalKey(Schema.Json),
-  select: Schema.optionalKey(Schema.String),
-})
-
-const BatchArgumentsSchema = Schema.Struct({
-  steps: Schema.Array(BatchStepSchema),
-  stopOnError: Schema.optionalKey(Schema.Boolean),
-  maxBytes: Schema.optionalKey(Schema.Number),
-})
-
-export interface BatchStepInput {
-  readonly id: string | undefined
-  readonly name: string
-  readonly stepArguments: Schema.Json | undefined
-  readonly select: string | undefined
-}
-
-export interface BatchArguments {
-  readonly steps: ReadonlyArray<BatchStepInput>
-  readonly stopOnError: boolean
-  readonly maxBytes: number | undefined
-}
-
-/** Decodes the entire batch before any step can execute. */
-export const readBatchArguments = (value: Schema.Json): BatchArguments | undefined => {
-  if (!isJsonObject(value)) return undefined
-
-  const decoded = Schema.decodeUnknownOption(BatchArgumentsSchema)(value)
-
-  if (Option.isNone(decoded)) return undefined
-
-  const steps = decoded.value.steps.map((step) => ({
-    id: step.id,
-    name: step.name,
-    stepArguments: step.arguments,
-    select: step.select,
-  }))
-
-  return {
-    steps,
-    stopOnError: decoded.value.stopOnError !== false,
-    maxBytes: decoded.value.maxBytes,
-  }
-}
-
-/** The optional paging fields of `result_read` and `tool_call` arguments. */
-export const readOptionalNumber = (object: JsonObject, field: string): number | undefined => {
-  const value = object[field]
-
-  return Predicate.isNumber(value) && Number.isFinite(value) ? value : undefined
-}
-
-export const readOptionalString = (object: JsonObject, field: string): string | undefined => {
-  const value = object[field]
-
-  return Predicate.isString(value) ? value : undefined
-}
-
-/** The names array of `tools_describe` arguments. */
-export const readNamesList = (value: Schema.Json): ReadonlyArray<string> => {
-  if (!isJsonObject(value)) return []
-
-  const names = value.names
-
-  if (!Array.isArray(names)) return []
-
-  const out: Array<string> = []
-
-  for (const entry of names) {
-    if (Predicate.isString(entry)) out.push(entry)
-  }
-
-  return out
 }

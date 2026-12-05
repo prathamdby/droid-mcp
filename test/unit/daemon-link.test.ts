@@ -649,6 +649,7 @@ describe("custody separation", () => {
             pathToFileURL(join(import.meta.dirname, "../support/fake-daemon.ts")).href,
           ),
         "const socketPath = process.argv[2]",
+        'if (process.env.OWNED_DAEMON_FIXTURE !== "allowed" || process.env.NODE_ENV !== undefined) process.exit(2)',
         "await startFakeDaemon(socketPath, {",
         "  onRequest: (request) => {",
         '    if (request.method === "daemon.authenticate") return { result: { userId: "u", orgId: "o" } }',
@@ -665,6 +666,7 @@ describe("custody separation", () => {
       {
         endpoint: { socketPath },
         auth: { apiKey: "test-key" },
+        baseEnv: { OWNED_DAEMON_FIXTURE: "allowed" },
         spawn: {
           command: process.execPath,
           args: ["--experimental-strip-types", helperPath, socketPath],

@@ -38,7 +38,7 @@ By default the server runs the `compact` profile. `tools/list` advertises 16 too
 
 If `select` fails after an operation completes, `tool_call` or the batch step returns `invalid_select` with a `ref` to its full result. Read that ref instead of repeating the operation. Byte offsets for `result_read` must fall on UTF-8 character boundaries; use `nextOffset` to page, or expect `invalid_offset` for an offset inside a character.
 
-`--profile full` advertises one tool per installed operation. Tools carry MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to help the client decide when to confirm an action.
+`--profile full` advertises one tool per installed operation plus `result_read`. In compact, call unadvertised installed operations through `tool_call` or `batch`. Tools carry MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to help the client decide when to confirm an action.
 
 `node --experimental-strip-types scripts/measure.ts` prints the `initialize` and `tools/list` sizes for both profiles.
 
@@ -66,15 +66,7 @@ and [Droid SDK 0.10.0](https://www.npmjs.com/package/@factory/droid-sdk) are cur
 The SDK declares 165 wire methods and protocol `1.269.0`.
 CLI versions and wire protocol versions are separate.
 The daemon client adopts the peer's protocol version and retries once on a mismatch.
-`droid_list_skills`, `droid_list_tools`, `droid_list_mcp_tools`, and
-`droid_list_mcp_registry` are not advertised. `tool_call` and `batch` return `unknown_tool`
-with supported replacements: `session_list_skills` or `daemon_list_skills`,
-`session_list_tools`, `session_list_mcp_tools` or `daemon_list_mcp_tools`, and
-`daemon_list_mcp_registry`, respectively. These replacements require a session id.
-`tools_describe` lists removed names in `unknown` without discarding valid descriptions.
-Other methods rejected as unimplemented return `daemon_method_unsupported` with
-the method and peer protocol version. Transport failures retain their codes;
-malformed replies and schema failures remain `daemon_protocol_error`.
+Removed Droid list names fail with `unknown_operation`. Discovery and dispatch suggest only replacements that are installed, such as `daemon_list_skills`, `daemon_list_mcp_tools`, or `daemon_list_mcp_registry`. Unsupported daemon methods return `daemon_method_unsupported` with the method and peer protocol version.
 See the [Factory changelog](https://docs.factory.com/changelog/release-notes).
 
 ## Set it up
@@ -97,7 +89,7 @@ For an HTTP client that accepts this configuration format:
 }
 ```
 
-Call `server_info` to confirm the tool profile, installed providers, and autonomy ceiling. Call `skill_read` before starting a session. The setup guide describes how to verify the client can complete a turn.
+Call `server_info` to confirm the tool profile, installed providers, and autonomy ceiling. Call `skill_read({})` before gated work, or use `skill_read({ topic: "session-loop" })` for a focused workflow. The setup guide describes how to verify the client can complete a turn.
 
 If you run the server on another machine, put a TLS proxy in front of it and keep the key required. See [Hosting](docs/hosting.md).
 
@@ -107,15 +99,17 @@ Run `pnpm start --help` for the flags and environment variables supported by you
 
 ## Security
 
+Use `--read-only` or `DROID_MCP_READ_ONLY=true` to disable writes, session starts, and owned daemon startup. `--no-guidance` disables the guide prerequisite, not authority or confirmation. When a mutation returns a preview, show it to the user and send the exact arguments with `confirmToken` only after approval. A token is not independent proof of consent.
+
+`server_info.metrics` reports process-local operation counts and durations. It does not persist or transmit measurements or store call arguments, credentials, or outputs. Multiple HTTP keys share configured upstream provider credentials; use separately configured instances for separate upstream identities.
+
 - Keep the MCP keys secret. Anyone who has a key can drive Droid on the host.
 - The server binds to localhost by default. Do not expose the port without TLS and a required key.
 - HTTP rejects requests from an `Origin` other than the listener's own origin. There is no CLI origin allowlist.
 - The REST and Context tools redact secrets from results and errors. A minted service-account key value is never returned, and secret values sent to the organization secrets tool are never echoed back.
 - `--max-autonomy` bounds local `session_create` and `session_run`, the permission outcomes those sessions offer, and any authority field a generated tool sends explicitly (`autonomyLevel`, `autonomyMode`, `subagentAutonomyLevel`, and `skipPermissionsUnsafe: true`).
-- `daemon_initialize_session` and `droid_initialize_session` copy an omitted `autonomyLevel` or `autonomyMode` from one `daemon_get_default_settings` snapshot onto that request. A snapshot value inside the cap is kept. A snapshot value above the cap is sent as the cap. A missing level is sent as `off`, and a missing mode as `normal`. When the cap is below `high`, an omitted `skipPermissionsUnsafe` is sent as `false`. The snapshot is read for that request only; persistent defaults are left unchanged. Initialize has no `subagentAutonomyLevel` field.
-- `daemon_load_session` and `droid_load_session` send no saved authority, and work already queued on that session can be running. Use `session_create` and `session_run` when the cap has to bound the work.
 - `daemon_initialize_session` copies an omitted `autonomyLevel`, `autonomyMode`, and, when `--max-autonomy` is below `high`, `skipPermissionsUnsafe` from one `daemon_get_default_settings` snapshot onto that request. A lower observed default is kept. A missing field becomes `off`, `normal`, or `false`. The call does not change persistent defaults.
-- `daemon_load_session` and `droid_load_session` open a saved session at the authority stored with it. List and message reads do not show that authority, and `daemon_initialize_session` has no `subagentAutonomyLevel` field. Use local `session_create` or `session_run` when the work must stay inside `--max-autonomy`.
+- `daemon_load_session` and `droid_load_session` open a saved session at the authority stored with it. List and message reads do not show that authority, and `daemon_initialize_session` has no `subagentAutonomyLevel` field. Use local `session_create` or `session_run` when the work must stay inside `--max-autonomy`. Loads, queued work and automation starts are hidden unless `--allow-unverified-daemon-authority` is enabled.
 
 ## Development
 

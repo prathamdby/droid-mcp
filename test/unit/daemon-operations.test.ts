@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -39,6 +39,7 @@ import type { Released } from "../../src/disclosure/index.ts"
 import { dialectLayer } from "../../src/factory-dialect/index.ts"
 import { CURRENT_GUIDE_EDITION, Guidance, guidanceLayer } from "../../src/guidance/index.ts"
 import type { GuidanceApi } from "../../src/guidance/index.ts"
+import { workspacesLayer } from "../../src/workspace/index.ts"
 import { startFakeDaemon } from "../support/fake-daemon.ts"
 import type { FakeDaemon, ScriptedReply, SeenRequest } from "../support/fake-daemon.ts"
 
@@ -151,6 +152,7 @@ const makeServices = (
       disclosureLive,
       guidanceLive,
       callersLive,
+      Layer.provide(workspacesLayer({ allowedRoots: [process.cwd()] }), custodyLayer),
     ),
   )
 
@@ -311,8 +313,18 @@ describe("entries assembly", () => {
     expect(ids).toContain("daemon_list_models")
     expect(ids).toContain("daemon_update_session_settings")
     expect(ids).toContain("droid_update_session_settings")
-    expect(ids).toContain("droid_load_session")
-    expect(ids).toContain("daemon_load_session")
+
+    for (const id of [
+      "droid_load_session",
+      "daemon_load_session",
+      "daemon_add_user_message",
+      "daemon_resolve_queued_user_message",
+      "droid_resolve_queued_user_message",
+      "daemon_run_automation",
+      "daemon_dispatch_automation_run",
+    ]) {
+      expect(ids).not.toContain(id)
+    }
 
     // Session-owned methods are owned by the session runtime, never bound here.
     for (const id of [
@@ -343,6 +355,39 @@ describe("entries assembly", () => {
 
     // The catalog is broad: well over a hundred reviewed served methods.
     expect(ids.length).toBeGreaterThan(120)
+
+    const requiredConfirmation = [
+      "daemon_archive_session",
+      "daemon_kill_worker_session",
+      "daemon_delete_automation",
+      "daemon_delete_cron",
+      "daemon_cleanup_worktree",
+      "daemon_sf_delete_workstream",
+      "daemon_remove_mcp_server",
+      "droid_remove_mcp_server",
+      "daemon_uninstall_plugin",
+      "daemon_clear_mcp_auth",
+      "droid_clear_mcp_auth",
+      "daemon_update_session_defaults",
+      "daemon_execute_rewind",
+      "droid_execute_rewind",
+      "daemon_add_mcp_server",
+      "droid_add_mcp_server",
+      "daemon_toggle_mcp_server",
+      "droid_toggle_mcp_server",
+      "daemon_toggle_mcp_tool",
+      "droid_toggle_mcp_tool",
+    ]
+
+    const object = Schema.Record(Schema.String, Schema.Json)
+
+    for (const id of requiredConfirmation) {
+      const properties = listed.find((entry) => entry.id === id)?.inputSchema["properties"]
+
+      expect(Schema.is(object)(properties) && Object.hasOwn(properties, "confirmToken"), id).toBe(
+        true,
+      )
+    }
   })
 
   it("assembles into a catalog with zero duplicate identities", async () => {
@@ -402,8 +447,26 @@ describe("entries assembly", () => {
       cases.map(([name]) => `daemon_sf_${name}`).sort(),
     )
 
+    const gated = new Set([
+      "create_workstream",
+      "delete_workstream",
+      "publish_workstream_content",
+      "update_workstream",
+    ])
+
     for (const [name, params] of cases) {
-      const exit = await invoke(harness, `daemon_sf_${name}`, params)
+      const id = `daemon_sf_${name}`
+      let exit = await invoke(harness, id, params)
+
+      if (gated.has(name)) {
+        const preview = Schema.decodeUnknownSync(
+          Schema.Struct({ preview: Schema.Literal(true), confirmToken: Schema.NonEmptyString }),
+        )(jsonOf(exit))
+
+        const args = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(params)
+
+        exit = await invoke(harness, id, { ...args, confirmToken: preview.confirmToken })
+      }
 
       expect(expectFailure(exit)).toBeInstanceOf(PeerFailure)
     }
@@ -457,6 +520,22 @@ describe("entries assembly", () => {
 })
 
 describe("read operations end to end", () => {
+  it("refuses unknown daemon arguments without dispatching a request", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+
+    for (const [name, args] of [
+      ["daemon_list_opened_sessions", { unexpected: true }],
+      ["daemon_list_opened_sessions", { filter: { includeBtwForks: true, unexpected: true } }],
+      ["daemon_list_models", { unexpected: true }],
+      ["daemon_list_models", null],
+    ] as const) {
+      expect(expectFailure(await invoke(harness, name, args))._tag).toBe("InvalidInput")
+    }
+
+    expect(appRequests(daemon)).toHaveLength(0)
+  })
+
   it("executes daemon_list_opened_sessions against the fake daemon through capabilities.invoke", async () => {
     const daemon = await fakeDaemon((request) => {
       if (request.method === "daemon.list_opened_sessions") return LISTENING.list_opened
@@ -523,7 +602,6 @@ describe("daemon write annotations", () => {
     ["daemon_compact_session", false],
     ["daemon_execute_rewind", true],
     ["daemon_fork_session", false],
-    ["daemon_git_commit", false],
     ["daemon_interrupt_session", false],
     ["daemon_kill_worker_session", true],
     ["daemon_resolve_user_preferences", false],
@@ -564,6 +642,29 @@ describe("daemon rejections", () => {
 })
 
 describe("fail-closed unverifiable authority", () => {
+  it.each(["daemon_run_automation", "daemon_dispatch_automation_run"])(
+    "hides and refuses %s unless unverified authority is opted in",
+    async (id) => {
+      const daemon = await fakeDaemon()
+      const locked = await makeHarness(daemon)
+      const allowed = await makeHarness(daemon, {}, { allowUnverifiedDaemonAuthority: true })
+
+      const denied = await invoke(locked, id, {})
+
+      const hidden = await Effect.runPromiseExit(
+        locked.services.capabilities.describe(locked.catalog, locked.who, id),
+      )
+
+      const visible = await Effect.runPromise(
+        allowed.services.capabilities.describe(allowed.catalog, allowed.who, id),
+      )
+
+      expect(expectFailure(denied)._tag).toBe("authority_unverifiable")
+      expect(Exit.isFailure(hidden)).toBe(true)
+      expect(visible.inputSchema).toHaveProperty(["properties", "confirmToken"])
+      expect(daemon.requests).toHaveLength(0)
+    },
+  )
   it("daemon_load_session fails with authority_unverifiable before any RPC dispatch", async () => {
     const daemon = await fakeDaemon((request) => {
       if (request.method === "daemon.load_session") return { result: {} }
@@ -592,7 +693,6 @@ describe("fail-closed unverifiable authority", () => {
 
     const exit = await invoke(harness, "droid_load_session", {
       sessionId: "sess-1",
-      token: "tok-fixture",
     })
 
     const error = expectFailure(exit)
@@ -624,11 +724,7 @@ describe("fail-closed unverifiable authority", () => {
       return undefined
     })
 
-    const harness = await makeHarness(
-      daemon,
-      { allowUnverifiedDaemonAuthority: true },
-      { allowUnverifiedDaemonAuthority: true },
-    )
+    const harness = await makeHarness(daemon, {}, { allowUnverifiedDaemonAuthority: true })
 
     const exit = await invoke(harness, "daemon_load_session", {
       sessionId: "sess-1",
@@ -651,7 +747,7 @@ describe("fail-closed unverifiable authority", () => {
     // bypassed and never dispatched.
     const harness = await makeHarness(
       daemon,
-      { allowUnverifiedDaemonAuthority: true },
+      {},
       { allowUnverifiedDaemonAuthority: true, maxAutonomy: "medium" },
     )
 
@@ -674,11 +770,7 @@ describe("fail-closed unverifiable authority", () => {
       return undefined
     })
 
-    const harness = await makeHarness(
-      daemon,
-      { allowUnverifiedDaemonAuthority: true },
-      { allowUnverifiedDaemonAuthority: true },
-    )
+    const harness = await makeHarness(daemon, {}, { allowUnverifiedDaemonAuthority: true })
 
     const exit = await invoke(harness, "daemon_add_user_message", {
       messageId: "msg-1",
@@ -688,6 +780,208 @@ describe("fail-closed unverifiable authority", () => {
 
     expect(jsonOf(exit)).toEqual({ queued: true })
     expect(requestsFor(daemon, "daemon.add_user_message")).toHaveLength(1)
+  })
+})
+
+describe("daemon workspace admission and submitted secrets", () => {
+  it("previews and confirms a branch checkout and setup-profile save", async () => {
+    const daemon = await fakeDaemon(({ method }): ScriptedReply | undefined => {
+      if (method === "daemon.checkout_git_branch")
+        return { result: { status: "checked_out", currentBranch: "fixture" } }
+
+      if (method === "daemon.save_worktree_setup_profile") return { result: {} }
+
+      return undefined
+    })
+
+    const harness = await makeHarness(daemon)
+
+    const operands: ReadonlyArray<readonly [string, Record<string, Schema.Json>, Schema.Json]> = [
+      [
+        "daemon_checkout_git_branch",
+        { cwd: process.cwd() + "/.", branch: "fixture" },
+        { branch: "fixture", cwd: process.cwd() },
+      ],
+      [
+        "daemon_save_worktree_setup_profile",
+        { cwd: process.cwd(), name: "fixture", script: "fixture text" },
+        { name: "fixture" },
+      ],
+    ]
+
+    for (const [id, args, fields] of operands) {
+      const before = daemon.requests.length
+
+      const preview = jsonOf(await invoke(harness, id, args))
+
+      const token = Schema.decodeUnknownSync(Schema.Struct({ confirmToken: Schema.String }))(
+        preview,
+      ).confirmToken
+
+      expect(preview).toMatchObject({ preview: true, target: { fields } })
+      expect(daemon.requests).toHaveLength(before)
+      expect(Exit.isSuccess(await invoke(harness, id, { ...args, confirmToken: token }))).toBe(true)
+    }
+
+    expect(requestsFor(daemon, "daemon.checkout_git_branch")[0]?.params).toMatchObject({
+      cwd: process.cwd(),
+    })
+  })
+
+  it("does not dispatch a filesystem read when the peer would choose the cwd", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+
+    const result = await invoke(harness, "daemon_list_files", { sessionId: "s" })
+
+    expect(expectFailure(result).message).toContain("provide cwd")
+    expect(daemon.requests).toHaveLength(0)
+  })
+
+  it("does not dispatch terminal or Git mutations against peer-selected paths", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+
+    const terminal = await invoke(harness, "daemon_create_terminal", {
+      sessionId: "s",
+      terminalId: "t",
+    })
+
+    expect(expectFailure(terminal).message).toContain("provide cwd")
+
+    for (const id of ["daemon_git_commit", "daemon_git_push", "daemon_create_pr"]) {
+      expect(expectFailure(await invoke(harness, id, {}))._tag).toBe("OperationNotFound")
+    }
+
+    expect(daemon.requests).toHaveLength(0)
+  })
+
+  it("does not expose stored MCP secrets from a configuration read", async () => {
+    const envValue = "stored-environment-credential"
+    const headerValue = "stored-header-credential"
+    const oauthValue = "stored-oauth-credential"
+
+    const daemon = await fakeDaemon((request): ScriptedReply | undefined =>
+      request.method === "daemon.get_mcp_config"
+        ? {
+            result: {
+              servers: [
+                {
+                  name: "local",
+                  source: "user",
+                  config: {
+                    type: "stdio",
+                    command: "fixture",
+                    args: [],
+                    env: { SECRET: envValue },
+                  },
+                },
+                {
+                  name: "remote",
+                  source: "project",
+                  config: {
+                    type: "http",
+                    url: "https://example.com",
+                    headers: { Authorization: headerValue },
+                    oauth: { clientSecret: oauthValue },
+                  },
+                },
+              ],
+            },
+          }
+        : undefined,
+    )
+
+    const harness = await makeHarness(daemon)
+    const result = jsonOf(await invoke(harness, "daemon_get_mcp_config", {}))
+
+    expect(result).toMatchObject({ servers: [{ name: "local" }, { name: "remote" }] })
+
+    for (const secret of [envValue, headerValue, oauthValue]) {
+      expect(JSON.stringify(result)).not.toContain(secret)
+    }
+  })
+
+  it("refuses top-level, nested, and array paths before even authenticating", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+
+    const cases = [
+      { id: "daemon_check_folder_trust", args: { path: "/tmp" } },
+      {
+        id: "daemon_get_checkout_metadata",
+        args: { subscriptionId: "test", directories: [process.cwd(), "/tmp"] },
+      },
+      {
+        id: "daemon_write_workspace_file_content",
+        args: { sessionId: "s", cwd: process.cwd(), filePath: "../escaped", content: "sample" },
+      },
+      {
+        id: "daemon_initialize_session",
+        args: {
+          machineId: "test",
+          cwd: process.cwd(),
+          worktreeDir: "/tmp",
+          token: "synthetic-key",
+        },
+      },
+      {
+        id: "daemon_create_cron",
+        args: { scope: { type: "session", sessionId: "s", sessionCwd: "/tmp" } },
+      },
+    ] as const
+
+    for (const { id, args } of cases) {
+      const failure = expectFailure(await invoke(harness, id, args))
+
+      expect(failure._tag, id).toBe("InvalidInput")
+      expect(failure.message, id).toContain("workspace root")
+    }
+
+    expect(daemon.requests).toHaveLength(0)
+  })
+
+  it("rejects an outside symlink path offered in a daemon request", async () => {
+    const daemon = await fakeDaemon()
+    const harness = await makeHarness(daemon)
+    const dir = mkdtempSync(join(process.cwd(), "daemon-path-test-"))
+
+    dirs.push(dir)
+
+    const link = join(dir, "alias")
+
+    symlinkSync(tmpdir(), link)
+
+    const denied = await invoke(harness, "daemon_check_folder_trust", { path: link })
+
+    expect(expectFailure(denied)._tag).toBe("InvalidInput")
+    expect(daemon.requests).toHaveLength(0)
+  })
+
+  it("scrubs submitted daemon auth codes and state from rejected replies", async () => {
+    const code = "synthetic-oauth-code"
+    const state = "synthetic-oauth-state"
+
+    const daemon = await fakeDaemon((request) =>
+      request.method === "daemon.submit_mcp_auth_code"
+        ? { error: { code: -32602, message: "rejected " + code + " and " + state } }
+        : undefined,
+    )
+
+    const harness = await makeHarness(daemon)
+
+    const error = expectFailure(
+      await invoke(harness, "daemon_submit_mcp_auth_code", {
+        sessionId: "s",
+        serverName: "mcp",
+        code,
+        state,
+      }),
+    )
+
+    expect(error).toHaveProperty("detail", "rejected [REDACTED] and [REDACTED]")
+    expect(JSON.stringify(error)).not.toContain(code)
+    expect(JSON.stringify(error)).not.toContain(state)
   })
 })
 
@@ -708,7 +1002,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
     })
 
@@ -727,7 +1021,7 @@ describe("initialize narrowing", () => {
 
     expect(params).toMatchObject({
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       autonomyLevel: "low",
       autonomyMode: "auto-low",
     })
@@ -748,7 +1042,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
     })
 
@@ -774,7 +1068,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
     })
 
@@ -804,7 +1098,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
       skipPermissionsUnsafe: true,
     })
@@ -821,7 +1115,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
       autonomyLevel: "high",
     })
@@ -849,7 +1143,7 @@ describe("initialize narrowing", () => {
 
     const exit = await invoke(harness, "daemon_initialize_session", {
       machineId: "machine-1",
-      cwd: "/workspace",
+      cwd: process.cwd(),
       token: "tok-fixture",
     })
 

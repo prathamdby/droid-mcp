@@ -43,17 +43,21 @@ import type {
 } from "../../daemon-link/index.ts"
 import { ReleasePayload } from "../../disclosure/index.ts"
 import type { Binding } from "../../factory-dialect/index.ts"
+import type { WorkspacesApi } from "../../workspace/index.ts"
 import {
+  admitPaths,
   capModeOf,
   decodeJsonRecord,
   explicitLevelsOf,
   familyOf,
   levelWithinCap,
+  mcpConfigMetadata,
   modeLevelOf,
   operationIdOf,
   readLevelField,
   readModeField,
   semanticsOf,
+  submittedSecrets,
 } from "./entries.ts"
 import type { MethodSemantics } from "./entries.ts"
 
@@ -68,7 +72,6 @@ import type { MethodSemantics } from "./entries.ts"
  */
 export interface DaemonPeer {
   readonly peerId: string
-  readonly allowUnverifiedDaemonAuthority: boolean
   readonly guidanceRequired: boolean
   readonly servedMethods: ReadonlySet<string> | undefined
 }
@@ -108,7 +111,14 @@ const translateLinkFailure = (failure: LinkFailure): OperationFailure =>
             variant.code === -32601
               ? "daemon_method_unsupported"
               : "daemon_rejected_" + String(variant.code),
-          message: "the daemon rejected the request: " + variant.message,
+          message:
+            variant.code === -32601
+              ? "daemon method " +
+                (variant.method ?? "unknown") +
+                " is unsupported in protocol " +
+                (variant.protocolVersion ?? "unknown")
+              : variant.message,
+          detail: variant.detail,
         }),
     ),
     Match.when(
@@ -137,19 +147,13 @@ const translateLinkFailure = (failure: LinkFailure): OperationFailure =>
   )
 
 // ---------------------------------------------------------------------------
-// Input decoding: exactly the reviewed params schema; absent input decodes
-// as the empty object when the schema admits it
+// Input decoding: exactly the reviewed params schema
 // ---------------------------------------------------------------------------
 
 const decodeParams =
   (method: string, binding: Binding<Schema.Json, Schema.Json>) =>
   (input: Schema.Json): Effect.Effect<Readonly<Record<string, Schema.Json>>, InvalidInput> => {
-    // An absent argument object — undefined at the boundary or JSON null —
-    // means "no fields"; anything else is validated strictly, so malformed
-    // input never silently becomes an empty request.
-    const effective = input === undefined || input === null ? {} : input
-
-    const decoded = Option.getOrUndefined(binding.decodeParams(effective))
+    const decoded = Option.getOrUndefined(binding.decodeParams(input))
 
     if (decoded === undefined) {
       return Effect.fail(
@@ -377,6 +381,7 @@ const narrowedWire = (
 // ---------------------------------------------------------------------------
 
 interface BindContext {
+  readonly workspaces: WorkspacesApi
   readonly link: DaemonLinkService
   readonly peer: DaemonPeer
   readonly ceiling: AutonomyLevel
@@ -405,7 +410,10 @@ const buildDefinition = (
   const baseFacts = {
     id,
     family,
-    description: semantics.description,
+    description:
+      method === "daemon.get_mcp_config"
+        ? "List MCP configuration names, sources, and connection status without exposing settings."
+        : semantics.description,
     // SAFETY: the binding's params schema is the reviewed JSON Schema object
     // the build-time extractor emitted; `JsonSchemaObject` is structurally
     // identical and the assertion only crosses the module boundary.
@@ -424,7 +432,11 @@ const buildDefinition = (
     ? { ...baseFacts, prerequisite: { edition: "droid-v1" } }
     : baseFacts
 
-  const decode = decodeParams(method, binding)
+  const decode = (input: Schema.Json) =>
+    decodeParams(
+      method,
+      binding,
+    )(input).pipe(Effect.flatMap((decoded) => admitPaths(ctx.workspaces, method, decoded)))
 
   const demand = (input: Readonly<Record<string, Schema.Json>>): Demand => {
     const base: Demand = { effect: semantics.effect, operation: method }
@@ -517,18 +529,24 @@ const buildDefinition = (
   }
 
   const sensitiveKeys = semantics.sensitive
-    ? ["token", "clientSecret", "apiKey", "headers"]
+    ? ["token", "clientSecret", "apiKey", "headers", "env"]
     : undefined
 
   const definition: Definition<Readonly<Record<string, Schema.Json>>, Schema.Json> = {
     facts,
+    confirmation:
+      semantics.confirmation === undefined
+        ? undefined
+        : { kind: semantics.confirmation, effectiveTarget: (input) => input },
     decode,
     target: () => targetRef,
     demand,
     evidence: (_who, input) => evidence(input),
+    sensitiveInputValues: (input) => submittedSecrets(method, input),
     perform,
     classify: (_input, output) => {
-      const payload = { payload: ReleasePayload.JsonValue({ value: output }) }
+      const value = method === "daemon.get_mcp_config" ? mcpConfigMetadata(output) : output
+      const payload = { payload: ReleasePayload.JsonValue({ value }) }
 
       return sensitiveKeys === undefined ? payload : { ...payload, sensitiveKeys }
     },
@@ -545,13 +563,14 @@ const buildDefinition = (
  */
 export const bindEntries = (
   capabilities: CapabilitiesApi,
+  workspaces: WorkspacesApi,
   link: DaemonLinkService,
   peer: DaemonPeer,
   ceiling: AutonomyLevel,
   bindings: ReadonlyArray<Binding<Schema.Json, Schema.Json>>,
   defaultsBinding: Binding<Schema.Json, Schema.Json> | undefined,
 ): ReadonlyArray<BoundOperation> => {
-  const ctx: BindContext = { link, peer, ceiling, defaultsBinding }
+  const ctx: BindContext = { workspaces, link, peer, ceiling, defaultsBinding }
 
   return bindings.map((binding) =>
     capabilities.bind(buildDefinition(ctx, binding, semanticsOf(binding.method))),

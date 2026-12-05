@@ -1,24 +1,17 @@
 import * as Effect from "effect/Effect"
-import * as Schema from "effect/Schema"
 
 import type { AutonomyLevel } from "../../authority/index.ts"
-import { InvalidInput } from "../../capabilities/index.ts"
+import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { BoundOperation, Capabilities } from "../../capabilities/index.ts"
 import { ReleasePayload } from "../../disclosure/index.ts"
-import type { View } from "../../presentation/index.ts"
-
-const emptyArgs = Schema.decodeUnknownEffect(Schema.Struct({}), { onExcessProperty: "error" })
-
-export const decodeEmptyArgs = (input: Schema.Json): Effect.Effect<void, InvalidInput> =>
-  emptyArgs(input).pipe(
-    Effect.asVoid,
-    Effect.mapError(() => new InvalidInput({ message: "expected empty arguments" })),
-  )
+import type { PresentationApi, View } from "../../presentation/index.ts"
 
 export const bindServerInfo = (
   capabilities: Capabilities["Service"],
   maxAutonomy: AutonomyLevel,
+  readOnly: boolean,
   readView: () => View,
+  metrics: PresentationApi["metrics"],
 ): BoundOperation =>
   capabilities.bind({
     facts: {
@@ -35,7 +28,7 @@ export const bindServerInfo = (
         openWorldHint: false,
       },
     },
-    decode: decodeEmptyArgs,
+    decode: decodeEmptyArguments,
     target: () => ({ kind: "system", id: "server" }),
     demand: () => ({ effect: "read", operation: "server_info" }),
     perform: () =>
@@ -51,6 +44,8 @@ export const bindServerInfo = (
           familyCounts,
           providerKinds,
           maxAutonomy,
+          readOnly,
+          metrics: metrics(),
         }
       }),
     classify: (_input, value) => ({ payload: ReleasePayload.JsonValue({ value }) }),

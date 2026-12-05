@@ -9,6 +9,7 @@ import type { TargetRef } from "../../caller/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
+  emptyArgumentsContract,
   checkedDecode,
   destructiveAnnotations,
   destructiveIdempotentAnnotations,
@@ -17,7 +18,6 @@ import {
   jsonOutcome,
   hostedTransport,
   readOnlyAnnotations,
-  schemaOf,
   segment,
   writeAnnotations,
 } from "./kit.ts"
@@ -57,33 +57,31 @@ const Repositories = Schema.Array(JsonBody).annotate({
 export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  type EmptyInput = Readonly<Record<string, never>>
-
   interface ListEnvironmentsInput {
     readonly serviceAccountId?: string
   }
 
-  const listEnvironments: Definition<ListEnvironmentsInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_list_environments",
-    description:
-      "List the Environments visible to the caller, with the default Environment id. " +
-      "Pass `serviceAccountId` to list as a service account.",
-    inputSchema: schemaOf({ serviceAccountId: { type: "string" } }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      Schema.Struct({ serviceAccountId: Schema.optionalKey(Schema.String) }),
-      "arguments do not match the schema",
-    ),
-    target: () => environmentsTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_list_environments", {
-        method: "GET",
-        path: ENVIRONMENTS,
-        query: queryEntries([["serviceAccountId", input.serviceAccountId]]),
-      }),
-  })
+  const listEnvironments: Definition<ListEnvironmentsInput, HostedOutcome> =
+    hostedOperation<ListEnvironmentsInput>(ctx, {
+      id: "rest_list_environments",
+      description:
+        "List the Environments visible to the caller, with the default Environment id. " +
+        "Pass `serviceAccountId` to list as a service account.",
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        Schema.Struct({ serviceAccountId: Schema.optionalKey(Schema.String) }),
+        "arguments do not match the schema",
+      ),
+      target: () => environmentsTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_list_environments", {
+          method: "GET",
+          path: ENVIRONMENTS,
+          query: queryEntries([["serviceAccountId", input.serviceAccountId]]),
+        }),
+    })
 
   interface CreateEnvironmentInput {
     readonly body: {
@@ -100,10 +98,10 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     ctx,
     {
       id: "rest_create_environment",
+      confirmation: { kind: "spending" },
       description:
         "Create an Environment from `name` and `repositories` and start its first build. " +
         "Returns the new id and build id.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: writeAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -163,26 +161,26 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
   const environmentCheck = (input: EnvironmentInput): string | undefined =>
     firstIdProblem([["environmentId", input.environmentId]])
 
-  const getEnvironment: Definition<EnvironmentInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_get_environment",
-    description: "Read one Environment by id, including its repositories, source, and build.",
-    inputSchema: schemaOf({ environmentId: { type: "string" } }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      environmentIdSchema,
-      "arguments do not match the schema",
-      environmentCheck,
-    ),
-    target: (input) => environmentTarget(input.environmentId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_get_environment", {
-        method: "GET",
-        path: environmentPath(input.environmentId),
-        query: [],
-      }),
-  })
+  const getEnvironment: Definition<EnvironmentInput, HostedOutcome> =
+    hostedOperation<EnvironmentInput>(ctx, {
+      id: "rest_get_environment",
+      description: "Read one Environment by id, including its repositories, source, and build.",
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        environmentIdSchema,
+        "arguments do not match the schema",
+        environmentCheck,
+      ),
+      target: (input) => environmentTarget(input.environmentId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_get_environment", {
+          method: "GET",
+          path: environmentPath(input.environmentId),
+          query: [],
+        }),
+    })
 
   interface UpdateEnvironmentInput extends EnvironmentInput {
     readonly body: {
@@ -197,10 +195,10 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     ctx,
     {
       id: "rest_update_environment",
+      confirmation: { kind: "shared_impact" },
       description:
         "Update an Environment's name, repositories, setup script, or source; a change that " +
         "affects the image starts a new build.",
-      inputSchema: schemaOf({ environmentId: { type: "string" }, body: { type: "object" } }),
       annotations: idempotentWriteAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -251,44 +249,45 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     },
   )
 
-  const deleteEnvironment: Definition<EnvironmentInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_delete_environment",
-    description:
-      "Delete an Environment. Upstream answers 409 when it cannot be deleted. " +
-      "Destructive; confirm before calling.",
-    inputSchema: schemaOf({ environmentId: { type: "string" } }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      environmentIdSchema,
-      "arguments do not match the schema",
-      environmentCheck,
-    ),
-    target: (input) => environmentTarget(input.environmentId),
-    perform: (input) =>
-      jsonOutcome(
-        transport,
-        "rest_delete_environment",
-        {
-          method: "DELETE",
-          path: environmentPath(input.environmentId),
-          query: [],
-        },
-        { emptyResponse: true },
+  const deleteEnvironment: Definition<EnvironmentInput, HostedOutcome> =
+    hostedOperation<EnvironmentInput>(ctx, {
+      id: "rest_delete_environment",
+      confirmation: { kind: "destructive" },
+      description:
+        "Delete an Environment. Upstream answers 409 when it cannot be deleted. " +
+        "Destructive; confirm before calling.",
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        environmentIdSchema,
+        "arguments do not match the schema",
+        environmentCheck,
       ),
-  })
+      target: (input) => environmentTarget(input.environmentId),
+      perform: (input) =>
+        jsonOutcome(
+          transport,
+          "rest_delete_environment",
+          {
+            method: "DELETE",
+            path: environmentPath(input.environmentId),
+            query: [],
+          },
+          { emptyResponse: true },
+        ),
+    })
 
-  const ensureDefaultEnvironment: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const ensureDefaultEnvironment: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_ensure_default_environment",
+    confirmation: { kind: "spending" },
     description:
       "Make sure the caller has a default Environment, creating one if needed. Safe to " +
       "repeat; returns { ok: true }.",
-    inputSchema: schemaOf({}),
     annotations: idempotentWriteAnnotations,
     effect: "write",
     replay: "no_retry",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: emptyArgumentsContract,
     target: () => environmentsTarget,
     perform: () =>
       jsonOutcome(
@@ -312,10 +311,10 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
   const setDefaultEnvironment: Definition<SetDefaultEnvironmentInput, HostedOutcome> =
     hostedOperation(ctx, {
       id: "rest_set_default_environment",
+      confirmation: { kind: "shared_impact" },
       description:
         "Make `environmentId` the default Environment, replacing the current default for " +
         "everyone who relies on it. Destructive; confirm before calling.",
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: destructiveIdempotentAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -335,16 +334,15 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
         }),
     })
 
-  const listEnvironmentSources: Definition<EmptyInput, HostedOutcome> = hostedOperation(ctx, {
+  const listEnvironmentSources: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_environment_sources",
     description:
       "List the sources an Environment can be built from, and the providers that are " +
       "unavailable.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: checkedDecode(Schema.Struct({}), "arguments must be an empty object"),
+    decode: emptyArgumentsContract,
     target: () => environmentsTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_environment_sources", {
@@ -363,10 +361,6 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     hostedOperation(ctx, {
       id: "rest_list_environment_build_statuses",
       description: "Read the latest build status of each Environment in `environmentIds`.",
-      inputSchema: schemaOf({
-        environmentIds: { type: "array", items: { type: "string" } },
-        serviceAccountId: { type: "string" },
-      }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
@@ -397,7 +391,6 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
       description:
         "Read the build log excerpt of an Environment's current build. Use " +
         "rest_get_environment_build_attempt_diagnostics for an earlier attempt.",
-      inputSchema: schemaOf({ environmentId: { type: "string" } }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
@@ -431,10 +424,6 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
     hostedOperation(ctx, {
       id: "rest_get_environment_build_attempt_diagnostics",
       description: "Read the build log excerpt of one build attempt of an Environment.",
-      inputSchema: schemaOf({
-        environmentId: { type: "string" },
-        buildId: { type: "string" },
-      }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
@@ -448,51 +437,55 @@ export const environmentBinders = (ctx: OperationContext): ReadonlyArray<BindOpe
         }),
     })
 
-  const retryEnvironmentBuild: Definition<EnvironmentInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_retry_environment_build",
-    description:
-      "Start a new build of an Environment. Upstream answers 409 while a build is running.",
-    inputSchema: schemaOf({ environmentId: { type: "string" } }),
-    annotations: writeAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      environmentIdSchema,
-      "arguments do not match the schema",
-      environmentCheck,
-    ),
-    target: (input) => environmentTarget(input.environmentId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_retry_environment_build", {
-        method: "POST",
-        path: environmentPath(input.environmentId) + "/builds",
-        query: [],
-      }),
-  })
-
-  const cancelEnvironmentBuild: Definition<BuildInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_cancel_environment_build",
-    description:
-      "Cancel a running Environment build. Upstream answers 409 when the build is not " +
-      "running. Destructive; confirm before calling.",
-    inputSchema: schemaOf({ environmentId: { type: "string" }, buildId: { type: "string" } }),
-    annotations: destructiveIdempotentAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(buildInputSchema, "arguments do not match the schema", buildCheck),
-    target: (input) => environmentTarget(input.environmentId),
-    perform: (input) =>
-      jsonOutcome(
-        transport,
-        "rest_cancel_environment_build",
-        {
-          method: "POST",
-          path: buildPath(input.environmentId, input.buildId) + "/cancel",
-          query: [],
-        },
-        { emptyResponse: true },
+  const retryEnvironmentBuild: Definition<EnvironmentInput, HostedOutcome> =
+    hostedOperation<EnvironmentInput>(ctx, {
+      id: "rest_retry_environment_build",
+      confirmation: { kind: "spending" },
+      description:
+        "Start a new build of an Environment. Upstream answers 409 while a build is running.",
+      annotations: writeAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        environmentIdSchema,
+        "arguments do not match the schema",
+        environmentCheck,
       ),
-  })
+      target: (input) => environmentTarget(input.environmentId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_retry_environment_build", {
+          method: "POST",
+          path: environmentPath(input.environmentId) + "/builds",
+          query: [],
+        }),
+    })
+
+  const cancelEnvironmentBuild: Definition<BuildInput, HostedOutcome> = hostedOperation<BuildInput>(
+    ctx,
+    {
+      id: "rest_cancel_environment_build",
+      confirmation: { kind: "destructive" },
+      description:
+        "Cancel a running Environment build. Upstream answers 409 when the build is not " +
+        "running. Destructive; confirm before calling.",
+      annotations: destructiveIdempotentAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(buildInputSchema, "arguments do not match the schema", buildCheck),
+      target: (input) => environmentTarget(input.environmentId),
+      perform: (input) =>
+        jsonOutcome(
+          transport,
+          "rest_cancel_environment_build",
+          {
+            method: "POST",
+            path: buildPath(input.environmentId, input.buildId) + "/cancel",
+            query: [],
+          },
+          { emptyResponse: true },
+        ),
+    },
+  )
 
   return [
     binderOf(listEnvironments),

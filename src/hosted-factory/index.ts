@@ -24,8 +24,10 @@ import { Authority } from "../authority/index.ts"
 import { Callers } from "../caller/index.ts"
 import { Capabilities } from "../capabilities/index.ts"
 import type { BoundOperation } from "../capabilities/index.ts"
+import { validateContextHeaders } from "../context-headers/index.ts"
 import { Custody } from "../custody/index.ts"
 import { Disclosure } from "../disclosure/index.ts"
+import { parseFactoryOrigin } from "../factory-dialect/index.ts"
 import { Guidance } from "../guidance/index.ts"
 import { billingBinders } from "./private/billing.ts"
 import { ciBinders } from "./private/ci.ts"
@@ -137,27 +139,13 @@ const validateOrigin = (raw: string | undefined): Effect.Effect<string, HostedUn
     return Effect.fail(invalid("the hosted installation carries no origin", "missing-origin"))
   }
 
-  const trimmed = raw.trim()
+  const origin = parseFactoryOrigin(raw)
 
-  let parsed: URL
-
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    return Effect.fail(invalid("the hosted origin is not a valid URL", "invalid-origin"))
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return Effect.fail(
-      invalid("the hosted origin must use an explicit http or https scheme", "invalid-scheme"),
-    )
-  }
-
-  if (parsed.host.length === 0) {
-    return Effect.fail(invalid("the hosted origin must name a host", "missing-host"))
-  }
-
-  return Effect.succeed(parsed.origin)
+  return origin === undefined
+    ? Effect.fail(
+        invalid("the hosted origin must be bare HTTPS or loopback HTTP", "invalid-origin"),
+      )
+    : Effect.succeed(origin)
 }
 
 /**
@@ -199,6 +187,7 @@ export const hostedOperationsLayer: Layer.Layer<
   HostedOperations,
   Effect.gen(function* () {
     const capabilities = yield* Capabilities
+    const disclosure = yield* Disclosure
 
     /*
      * Authority, disclosure, custody, guidance and callers are reached
@@ -207,7 +196,6 @@ export const hostedOperationsLayer: Layer.Layer<
      * service never invokes them itself.
      */
     yield* Authority
-    yield* Disclosure
     yield* Custody
     yield* Guidance
     yield* Callers
@@ -217,10 +205,20 @@ export const hostedOperationsLayer: Layer.Layer<
         const origin = yield* validateOrigin(site.origin)
         yield* validateScopes(site.delegatedScopes)
 
+        const validation = validateContextHeaders(site.headers ?? {}, { reserved: "ignore" })
+
+        if (!validation.ok) {
+          return yield* invalid(
+            "the hosted installation has invalid static headers",
+            validation.problem.reason,
+          )
+        }
+
         const base: OperationContext = {
           origin,
+          disclosure,
           timeoutMs: site.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          headers: site.headers,
+          headers: validation.headers,
           credential: site.credential,
           fetch: site.fetch,
           sensitiveValues: [],

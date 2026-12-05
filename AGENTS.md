@@ -12,7 +12,7 @@ Every rule below is enforced deterministically. Do not work around the gates; ch
 | L0    | `disclosure`             | which payloads may leave the system and how protected values are scrubbed for each audience                           |
 | L0    | `custody`                | how resources are provisionally acquired, transferred across scopes and shut down within bounded time                 |
 | L0    | `factory-dialect`        | the exact wire versions, method strings, encodings and peer correlation formats of the Factory protocol               |
-| L0    | `context-headers`        | how operator-supplied Context header names and values are validated, normalized and reserved before transport binding |
+| L0    | `context-headers`        | how operator-supplied HTTP header names and values are validated, normalized and reserved before outbound request use |
 | L1    | `workspace`              | which filesystem roots are permitted and how checkouts are isolated, borrowed and cleaned up                          |
 | L1    | `authority`              | how required effects are compared, narrowed and granted per principal, target and evidence strength                   |
 | L1    | `guidance`               | the embedded operator guide content and the proof that its root instructions were delivered                           |
@@ -22,7 +22,7 @@ Every rule below is enforced deterministically. Do not work around the gates; ch
 | L2    | `capabilities`           | how operations are typed, bound, assembled and invoked — independent of any concrete operation list                   |
 | L2    | `decisions`              | how outstanding offers are tracked, validated against the original choices and resolved with one-winner reply rights  |
 | L2    | `local-exec`             | how the local executable is spawned, challenged, correlated and spoken to over its typed peer protocol                |
-| L3    | `daemon-operations`      | which operations the daemon serves, their replay restrictions and their enforceable settings                          |
+| L3    | `daemon-operations`      | which operations the daemon serves, their workspace inputs, replay restrictions and enforceable settings              |
 | L3    | `hosted-factory`         | which hosted operations exist at the configured origin and how their REST shapes are bound                            |
 | L3    | `prem-context`           | which Context operations exist at the configured origin and how spaces, documents and session records are bound       |
 | L4    | `placement`              | how a runnable provider is selected and a live lease is bound to caller, grant, workspace and credential              |

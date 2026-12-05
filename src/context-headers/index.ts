@@ -1,8 +1,9 @@
 /**
  * `context-headers` owns the validation and normalization of operator-supplied
- * static Context headers. The decision hidden here is which names and values
- * HTTP can carry safely, which names the Context transport owns, and how much
- * diagnostic information may cross without echoing configuration material.
+ * static headers for Context and hosted requests. The decision hidden here is
+ * which names and values HTTP can carry safely, which names the transport
+ * owns, and how much diagnostic information may cross without echoing
+ * configuration material.
  * It performs no transport I/O and knows nothing about the operation list.
  */
 import * as Predicate from "effect/Predicate"
@@ -47,7 +48,7 @@ export const hasForbiddenHeaderValueCharacter = (value: string): boolean => {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index)
 
-    if (code <= 0x08 || (code >= 0x0b && code <= 0x1f) || code === 0x7f || code > 0xff) {
+    if (code <= 0x08 || (code >= 0x0a && code <= 0x1f) || code === 0x7f || code > 0xff) {
       return true
     }
   }
@@ -78,7 +79,7 @@ export const isReservedHeaderName = (name: string): boolean =>
   RESERVED_HEADERS.has(name.toLowerCase())
 
 /**
- * Validates and normalizes static Context headers once for every entry path.
+ * Validates and normalizes static headers once for every entry path.
  * The input must be a record even for direct JavaScript embeddings, because
  * strings and arrays would otherwise enumerate as invented numeric header
  * names. Names must be HTTP tokens other than `__proto__`, which JavaScript

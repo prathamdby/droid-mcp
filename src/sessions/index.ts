@@ -1289,7 +1289,7 @@ export const sessionsLayer = (
             Effect.catchTag("OpenFailed", (failure) =>
               Effect.fail(
                 new RunFailed({
-                  code: "open_failed",
+                  code: failure.reason === "workspace_denied" ? "workspace_denied" : "open_failed",
                   message: failure.message,
                 }),
               ),

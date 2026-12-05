@@ -23,6 +23,39 @@ import type { GeneratedCodec } from "./private/generated-codecs.ts"
 export const JSONRPC_VERSION = "2.0"
 export const LEGACY_FACTORY_API_VERSION = "1.0.0"
 
+/** Parses a bare network endpoint before URL normalization can discard syntax. */
+export const parseBareEndpoint = (raw: string) => {
+  const match = /^([a-z]+):\/\/(\[[0-9a-f:.]+\]|[^\s/:?#@\\]+)(?::(\d+))?\/?$/i.exec(raw)
+
+  if (match === null || match[0] !== raw) return undefined
+
+  try {
+    const url = new URL(raw)
+    const port = match[3] === undefined ? undefined : Number(match[3])
+
+    return { url, port, literalHost: match[2].toLowerCase() }
+  } catch {
+    return undefined
+  }
+}
+
+export const parseFactoryOrigin = (raw: string): string | undefined => {
+  const parsed = parseBareEndpoint(raw)
+
+  if (parsed === undefined) return undefined
+
+  if (parsed.url.protocol === "https:") return parsed.url.origin
+
+  if (
+    parsed.url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(parsed.literalHost)
+  ) {
+    return parsed.url.origin
+  }
+
+  return undefined
+}
+
 /** The protocol version the pinned SDK declares; adopted until a peer reports its own. */
 export const SDK_PROTOCOL_VERSION = "1.269.0"
 
@@ -274,11 +307,6 @@ const compiledOf = (document: JsonSchemaObject): Schema.Codec<Schema.Json> => {
   return compiled
 }
 
-const decodeWith =
-  (document: JsonSchemaObject) =>
-  (input: Schema.Json): Option.Option<Schema.Json> =>
-    Schema.decodeUnknownOption(compiledOf(document))(input)
-
 const makeBinding = (codec: GeneratedCodec): Binding<Schema.Json, Schema.Json> => {
   // SAFETY: both schema documents are emitted by the build-time extractor as
   // object-rooted JSON Schema; the generated type is structurally identical
@@ -286,17 +314,16 @@ const makeBinding = (codec: GeneratedCodec): Binding<Schema.Json, Schema.Json> =
   const paramsSchema = codec.params as JsonSchemaObject
   // SAFETY: see paramsSchema above; the same extraction guarantees the shape.
   const resultSchema = codec.result as JsonSchemaObject
-  const decode = decodeWith(paramsSchema)
-  const decodeResult = decodeWith(resultSchema)
+  const params = compiledOf(paramsSchema)
 
   return {
     method: codec.method,
     direction: codec.direction,
     paramsSchema,
     resultSchema,
-    decodeParams: decode,
-    encodeParams: (input) => decode(input),
-    decodeResult,
+    decodeParams: Schema.decodeUnknownOption(params, { onExcessProperty: "error" }),
+    encodeParams: Schema.decodeUnknownOption(params),
+    decodeResult: Schema.decodeUnknownOption(compiledOf(resultSchema)),
     brand: "ReviewedBinding",
   }
 }
