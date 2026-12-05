@@ -163,7 +163,31 @@ describe("good MCP server wire checklist", () => {
             )
             expect(instructions).toContain("Keep IDs separate")
             expect(instructions).toContain("result_read")
-            expect(instructions).toContain("skill_read")
+            const topics = "session-loop, prompts, delegation, tool-families"
+
+            if (guidanceRequired) {
+              const families = [
+                "session_*",
+                ...((bits & 1) !== 0 ? ["daemon_*", "droid_*"] : []),
+                ...((bits & 2) !== 0 ? ["rest_*"] : []),
+              ]
+
+              const guidance =
+                /Call skill_read with no topic first before (.+?) operations that require guidance;/.exec(
+                  instructions,
+                )
+
+              expect(guidance?.[1]?.split(", ").sort()).toEqual(families.sort())
+              expect(instructions).toContain("pass topic (" + topics + ") for focused guides.")
+            } else {
+              expect(instructions).toContain(
+                "Call skill_read (optional topic: " +
+                  topics +
+                  ") for workflow guidance; the receipt gate is disabled.",
+              )
+              expect(instructions).not.toContain("with no topic first")
+            }
+
             expect(instructions.includes("confirmToken")).toBe(!readOnly)
             expect(instructions.includes("read-only")).toBe(readOnly)
 

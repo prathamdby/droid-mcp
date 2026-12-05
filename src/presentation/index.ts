@@ -61,6 +61,7 @@ import type {
 // compile time; they exist so the boundary checker sees the declared edges
 // and so omitted providers never load runtime code.
 import type {} from "../daemon-operations/index.ts"
+import { TOPICS } from "../guidance/index.ts"
 import type {} from "../hosted-factory/index.ts"
 import type {} from "../prem-context/index.ts"
 import { ReferenceProblem, containsReference, isReferenceObject } from "./private/refs.ts"
@@ -1632,11 +1633,31 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
           "Use Droid MCP to run and observe Factory Droid coding sessions in approved local workspaces" +
           (backends.length === 0 ? "." : " and to work with " + backends.join(", ") + ".")
 
+        const gatedFamilies = OPERATION_FAMILIES.filter((family) =>
+          body.roster.descriptions.some(
+            (entry) => entry.family === family && entry.requiresGuidance,
+          ),
+        ).map((family) => family + "_*")
+
+        const topics = TOPICS.join(", ")
+
+        const guidance =
+          body.guidanceRequired && gatedFamilies.length > 0
+            ? "Call skill_read with no topic first before " +
+              gatedFamilies.join(", ") +
+              " operations that require guidance; pass topic (" +
+              topics +
+              ") for focused guides."
+            : "Call skill_read (optional topic: " +
+              topics +
+              ") for workflow guidance; " +
+              (body.guidanceRequired
+                ? "no installed operations require a receipt."
+                : "the receipt gate is disabled.")
+
         return [
           purpose,
-          body.guidanceRequired
-            ? "Call skill_read first before a gated operation. Pass topic for a focused workflow guide."
-            : "Use skill_read with an optional topic for workflow guidance; the receipt gate is disabled.",
+          guidance,
           "Keep IDs separate: local session_*, daemon daemon_*/droid_*, hosted rest_*, and stored context_* IDs are not interchangeable.",
           body.readOnly
             ? "This server is read-only: mutations and session starts are disabled. Ask the operator to remove --read-only or clear DROID_MCP_READ_ONLY for writes."

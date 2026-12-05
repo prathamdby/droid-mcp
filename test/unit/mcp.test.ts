@@ -575,6 +575,10 @@ describe("mcp: protocol negotiation", () => {
 
       expect(instructions).toBe(services.presentation.instructions(services.view))
       expect(instructions).toContain("tools_search")
+      expect(instructions).toContain("Call skill_read with no topic first before session_*")
+      expect(instructions).toContain(
+        "pass topic (session-loop, prompts, delegation, tool-families)",
+      )
     } finally {
       await services.close()
     }
