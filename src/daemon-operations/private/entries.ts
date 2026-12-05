@@ -9,11 +9,16 @@
  * file has no entry even when its codec exists, and a method absent from the
  * reviewed manifest has no codec even when semantics exist for it.
  */
+import { isAbsolute, sep } from "node:path"
+
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
 import type { AutonomyLevel } from "../../authority/index.ts"
+import { InvalidInput } from "../../capabilities/index.ts"
 import type { ConfirmationPolicy } from "../../capabilities/index.ts"
+import type { WorkspacesApi } from "../../workspace/index.ts"
 
 const AutonomyLevelSchema = Schema.Literals(["off", "low", "medium", "high"])
 
@@ -69,6 +74,13 @@ export const DAEMON_UNSERVED_METHODS: ReadonlySet<string> = new Set([
 /** The connection handshake is transport evidence, never a public operation. */
 export const TRANSPORT_METHODS: ReadonlySet<string> = new Set(["daemon.authenticate"])
 
+/** The peer picks the repository, with no wire field to bind it to an admitted path. */
+export const UNVERIFIABLE_WORKSPACE_METHODS: ReadonlySet<string> = new Set([
+  "daemon.create_pr",
+  "daemon.git_commit",
+  "daemon.git_push",
+])
+
 /**
  * Queued work: the autonomy a submitted message runs under on an existing
  * daemon session is a property of that session, so no request field proves
@@ -76,6 +88,8 @@ export const TRANSPORT_METHODS: ReadonlySet<string> = new Set(["daemon.authentic
  */
 export const QUEUED_WORK_METHODS: ReadonlySet<string> = new Set([
   "daemon.add_user_message",
+  "daemon.run_automation",
+  "daemon.dispatch_automation_run",
   "droid.resolve_queued_user_message",
   "daemon.resolve_queued_user_message",
 ])
@@ -89,58 +103,55 @@ export const SESSION_LOAD_METHODS: ReadonlySet<string> = new Set([
   "droid.load_session",
 ])
 
-/** Non-destructive configure effects: writes against the peer or a session. */
-const CONFIGURE_METHODS: ReadonlySet<string> = new Set([
-  "daemon.update_session_settings",
-  "droid.update_session_settings",
-  "daemon.acknowledge_mission_readiness_warning",
-  "daemon.add_mcp_server",
-  "daemon.authenticate_mcp_server",
-  "daemon.cancel_mcp_auth",
-  "daemon.change_working_directory",
-  "daemon.checkout_git_branch",
-  "daemon.close_session",
-  "daemon.close_terminal",
-  "daemon.compact_session",
-  "daemon.create_terminal",
-  "daemon.fork_session",
-  "daemon.generate_semantic_diff",
-  "daemon.git_commit",
-  "daemon.initialize_session",
-  "daemon.interrupt_session",
-  "daemon.rename_automation",
-  "daemon.rename_session",
-  "daemon.resize_terminal",
-  "daemon.resolve_user_preferences",
-  "daemon.save_semantic_diff_cache",
-  "daemon.save_worktree_setup_profile",
-  "daemon.set_skill_disabled",
-  "daemon.sf.hydrate_workstream_content",
-  "daemon.sf.mark_events_read",
-  "daemon.sf.mark_events_unread",
-  "daemon.sf.resolve_activity_review",
-  "daemon.start_pull_request_layer_manifest_generation",
-  "daemon.submit_bug_report",
-  "daemon.submit_mcp_auth_code",
-  "daemon.submit_mcp_auth_error",
-  "daemon.toggle_mcp_server",
-  "daemon.toggle_mcp_tool",
-  "daemon.unarchive_session",
-  "daemon.warmup_cache",
-  "droid.add_mcp_server",
-  "droid.append_messages",
-  "droid.authenticate_mcp_server",
-  "droid.cancel_mcp_auth",
-  "droid.change_working_directory",
-  "droid.compact_session",
-  "droid.fork_session",
-  "droid.refresh_connector_tool_catalog",
-  "droid.rename_session",
-  "droid.set_skill_disabled",
-  "droid.submit_bug_report",
-  "droid.submit_mcp_auth_code",
-  "droid.toggle_mcp_server",
-  "droid.toggle_mcp_tool",
+/** Only reviewed reads may appear in read-only mode or replay after handoff. */
+const READ_METHODS: ReadonlySet<string> = new Set([
+  "daemon.check_folder_trust",
+  "daemon.get_automation_history",
+  "daemon.get_automation_visual",
+  "daemon.get_checkout_metadata",
+  "daemon.get_context_breakdown",
+  "daemon.get_default_settings",
+  "daemon.get_git_diff",
+  "daemon.get_git_diff_file_contents",
+  "daemon.get_mcp_config",
+  "daemon.get_rewind_info",
+  "daemon.get_semantic_diff_cache",
+  "daemon.get_session_messages",
+  "daemon.get_session_turn_outcome",
+  "daemon.get_user_preferences_state",
+  "daemon.get_workspace_file_content",
+  "daemon.inspect_mission_readiness",
+  "daemon.inspect_worktree_deletion",
+  "daemon.list_automations",
+  "daemon.list_available_plugins",
+  "daemon.list_available_sessions",
+  "daemon.list_commands",
+  "daemon.list_crons",
+  "daemon.list_files",
+  "daemon.list_git_branches",
+  "daemon.list_installed_plugins",
+  "daemon.list_managed_worktrees",
+  "daemon.list_marketplaces",
+  "daemon.list_mcp_registry",
+  "daemon.list_mcp_servers",
+  "daemon.list_mcp_tools",
+  "daemon.list_models",
+  "daemon.list_opened_sessions",
+  "daemon.list_skills",
+  "daemon.list_terminals",
+  "daemon.list_worktree_setup_profiles",
+  "daemon.search_files",
+  "daemon.search_sessions",
+  "daemon.sf.get_workstream",
+  "daemon.sf.list_activities",
+  "daemon.sf.list_changes",
+  "daemon.sf.list_events",
+  "daemon.sf.list_signals",
+  "daemon.sf.list_workstreams",
+  "daemon.validate_working_directory",
+  "droid.get_context_stats",
+  "droid.get_rewind_info",
+  "droid.list_mcp_servers",
 ])
 
 /** Consequential configure effects, keyed by the reviewed method. */
@@ -154,7 +165,6 @@ const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confir
   ["daemon.clear_mcp_auth", "destructive"],
   ["daemon.create_automation", "shared_impact"],
   ["daemon.create_cron", "shared_impact"],
-  ["daemon.create_pr", "shared_impact"],
   ["daemon.delete_automation", "destructive"],
   ["daemon.delete_cron", "destructive"],
   ["daemon.delete_custom_model", "destructive"],
@@ -162,7 +172,6 @@ const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confir
   ["daemon.dispatch_automation_run", "spending"],
   ["daemon.execute_rewind", "destructive"],
   ["daemon.fork_automation", "shared_impact"],
-  ["daemon.git_push", "destructive"],
   ["daemon.hold_session_crons", "shared_impact"],
   ["daemon.install_plugin", "shared_impact"],
   ["daemon.kill_worker_session", "destructive"],
@@ -205,6 +214,7 @@ const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confir
 
 /** Parameters that can carry tokens or other secrets a reply must never echo. */
 const SENSITIVE_METHODS: ReadonlySet<string> = new Set([
+  "daemon.get_mcp_config",
   "daemon.initialize_session",
   "daemon.load_session",
   "droid.load_session",
@@ -215,6 +225,7 @@ const SENSITIVE_METHODS: ReadonlySet<string> = new Set([
   "daemon.submit_mcp_auth_code",
   "droid.submit_mcp_auth_code",
   "daemon.submit_mcp_auth_error",
+  "daemon.create_terminal",
   "daemon.submit_bug_report",
   "droid.submit_bug_report",
 ])
@@ -330,10 +341,11 @@ export const explicitLevelsOf = (
 
 /**
  * The semantics table for one method, derived once from the structural sets
- * above. Anything not listed as configure/queued/load is a pure read.
+ * above. Only the reviewed read set receives read admission or replay.
  */
 export const semanticsOf = (method: string): MethodSemantics => {
   const initialize = method === "daemon.initialize_session"
+  const confirmation = CONFIRMATION_METHODS.get(method)
 
   if (SESSION_LOAD_METHODS.has(method)) {
     return {
@@ -349,15 +361,14 @@ export const semanticsOf = (method: string): MethodSemantics => {
     return {
       effect: "queued_work",
       destructive: false,
+      confirmation,
       initialize,
       sensitive: SENSITIVE_METHODS.has(method),
       description: descriptionOf(method),
     }
   }
 
-  const confirmation = CONFIRMATION_METHODS.get(method)
-
-  if (confirmation !== undefined || CONFIGURE_METHODS.has(method)) {
+  if (confirmation !== undefined || !READ_METHODS.has(method)) {
     return {
       effect: "configure",
       destructive: confirmation === "destructive",
@@ -375,4 +386,183 @@ export const semanticsOf = (method: string): MethodSemantics => {
     sensitive: SENSITIVE_METHODS.has(method),
     description: descriptionOf(method),
   }
+}
+
+const isRecord = Schema.is(JsonRecordSchema)
+const isString = Schema.is(Schema.String)
+
+// Reviewed filesystem fields in the request codecs, including nested
+// attachment, rewind, cron scope, and pull request lookup objects.
+const PATH_FIELDS: ReadonlySet<string> = new Set([
+  "basePath",
+  "cwd",
+  "filePath",
+  "prevFilePath",
+  "repoDir",
+  "runtimeSettingsPath",
+  "sessionCwd",
+  "sessionLocation",
+  "specSaveDir",
+  "workingDirectory",
+  "worktreeDir",
+  "worktreeDirectory",
+  "worktreePath",
+])
+
+const PATH_ARRAYS: ReadonlySet<string> = new Set(["directories", "imagePaths"])
+const RELATIVE_TO_CWD: ReadonlySet<string> = new Set(["filePath", "prevFilePath", "path"])
+const DIRECTORY_NAMES: ReadonlySet<string> = new Set(["automationDirName", "localDirName"])
+
+const NEEDS_CWD: ReadonlySet<string> = new Set([
+  "daemon.create_terminal",
+  "daemon.get_git_diff",
+  "daemon.get_git_diff_file_contents",
+  "daemon.get_workspace_file_content",
+  "daemon.list_files",
+  "daemon.search_files",
+  "daemon.write_workspace_file_content",
+])
+
+export const admitPaths = (
+  workspaces: WorkspacesApi,
+  method: string,
+  input: Readonly<Record<string, Schema.Json>>,
+): Effect.Effect<void, InvalidInput> => {
+  const cwd = input["cwd"]
+
+  if (NEEDS_CWD.has(method) && !isString(cwd)) {
+    return Effect.fail(new InvalidInput({ message: "provide cwd inside a workspace root" }))
+  }
+
+  const check = (name: string, path: string): Effect.Effect<void, InvalidInput> => {
+    const failure = () =>
+      new InvalidInput({ message: name + " must name a canonical path inside a workspace root" })
+
+    if (path.trim().length === 0 || path.includes("\0")) return Effect.fail(failure())
+
+    const absolute = isAbsolute(path)
+      ? path
+      : RELATIVE_TO_CWD.has(name) && isString(cwd) && isAbsolute(cwd)
+        ? cwd + sep + path
+        : undefined
+
+    if (absolute === undefined || path.split(sep).includes("..")) return Effect.fail(failure())
+
+    return workspaces
+      .admit(absolute, { canonical: true, allowMissing: name !== "cwd" })
+      .pipe(Effect.asVoid, Effect.mapError(failure))
+  }
+
+  const visit = (value: Schema.Json): Effect.Effect<void, InvalidInput> =>
+    Effect.gen(function* () {
+      if (Array.isArray(value)) {
+        for (const member of value) yield* visit(member)
+
+        return
+      }
+
+      if (!isRecord(value)) return
+
+      if (
+        method === "daemon.resolve_pull_request_statuses" &&
+        value["kind"] === "branch" &&
+        !isString(value["cwd"])
+      ) {
+        return yield* new InvalidInput({ message: "provide cwd for each branch workspace root" })
+      }
+
+      for (const [name, member] of Object.entries(value)) {
+        if (isString(member)) {
+          if (
+            DIRECTORY_NAMES.has(name) &&
+            (member === "." || member === ".." || !/^[^/\\\0]+$/.test(member))
+          ) {
+            return yield* new InvalidInput({ message: name + " must be a single directory name" })
+          }
+
+          if (name === "path" && value["source"] === "git-subdir") {
+            if (member.length === 0 || isAbsolute(member) || member.split(/[/\\]/).includes("..")) {
+              return yield* new InvalidInput({
+                message: "marketplace path must be inside the clone",
+              })
+            }
+          } else if (PATH_FIELDS.has(name) || name === "path") {
+            yield* check(name, member)
+          }
+        } else if (PATH_ARRAYS.has(name) && Array.isArray(member)) {
+          for (const path of member) if (isString(path)) yield* check(name, path)
+        } else if (name !== "env" && name !== "configuration" && name !== "schema") {
+          yield* visit(member)
+        }
+      }
+    })
+
+  return visit(input)
+}
+
+const SECRET_FIELDS: ReadonlySet<string> = new Set([
+  "apiKey",
+  "clientSecret",
+  "token",
+  "extraHeaders",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "apiKeyHelper",
+  "headers",
+  "env",
+])
+
+/** Configuration commands, arguments, URLs and diagnostics can carry stored credentials. */
+export const mcpConfigMetadata = (reply: Schema.Json) => {
+  const servers = isRecord(reply) ? reply["servers"] : undefined
+
+  return {
+    servers: Array.isArray(servers)
+      ? servers.flatMap((entry) => {
+          if (!isRecord(entry) || !isString(entry["name"]) || !isString(entry["source"])) return []
+
+          const info = { name: entry["name"], source: entry["source"] }
+          const status = entry["status"]
+
+          return [isString(status) ? { ...info, status } : info]
+        })
+      : [],
+  } satisfies Schema.Json
+}
+
+export const submittedSecrets = (
+  method: string,
+  input: Readonly<Record<string, Schema.Json>>,
+): ReadonlyArray<string> => {
+  const values: Array<string> = []
+
+  const visit = (value: Schema.Json, covered: boolean): void => {
+    if (isString(value)) {
+      if (covered) values.push(value)
+    } else if (Array.isArray(value)) {
+      for (const member of value) visit(member, covered)
+    } else if (isRecord(value)) {
+      for (const [name, member] of Object.entries(value)) {
+        if (name === "headers" && Array.isArray(member)) {
+          for (const header of member) {
+            if (isRecord(header) && isString(header["value"])) values.push(header["value"])
+          }
+        } else {
+          visit(member, covered || SECRET_FIELDS.has(name))
+        }
+      }
+    }
+  }
+
+  visit(input, false)
+
+  if (method.endsWith(".submit_mcp_auth_code") && isString(input["code"])) {
+    values.push(input["code"])
+  }
+
+  if (method.includes(".submit_mcp_auth_") && isString(input["state"])) {
+    values.push(input["state"])
+  }
+
+  return values
 }

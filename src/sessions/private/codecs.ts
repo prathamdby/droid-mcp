@@ -3,6 +3,8 @@
  * operations. Absent optional fields are omitted from encoded JSON rather than
  * emitted as null.
  */
+import { isAbsolute } from "node:path"
+
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
@@ -192,12 +194,17 @@ const SessionCreateInputSchema = Schema.Struct({
 
 export type SessionCreateInput = Schema.Schema.Type<typeof SessionCreateInputSchema>
 
+const validateCwd = <I extends { readonly cwd: string }>(
+  input: I,
+): Effect.Effect<I, InvalidInput> =>
+  isAbsolute(input.cwd) && !input.cwd.includes("\0")
+    ? Effect.succeed(input)
+    : Effect.fail(new InvalidInput({ message: "cwd must be a canonical absolute path" }))
+
 export const decodeSessionCreate = (
   input: Schema.Json,
 ): Effect.Effect<SessionCreateInput, InvalidInput> =>
-  Effect.flatMap(decodeWith("session_create", SessionCreateInputSchema, input), (decoded) =>
-    Effect.as(requireNonBlank("session_create", "cwd", decoded.cwd), decoded),
-  )
+  Effect.flatMap(decodeWith("session_create", SessionCreateInputSchema, input), validateCwd)
 
 // 2. session_stream
 const SessionStreamInputSchema = Schema.Struct({
@@ -267,9 +274,7 @@ export type SessionRunInput = Schema.Schema.Type<typeof SessionRunInputSchema>
 export const decodeSessionRun = (
   input: Schema.Json,
 ): Effect.Effect<SessionRunInput, InvalidInput> =>
-  Effect.flatMap(decodeWith("session_run", SessionRunInputSchema, input), (decoded) =>
-    Effect.as(requireNonBlank("session_run", "cwd", decoded.cwd), decoded),
-  )
+  Effect.flatMap(decodeWith("session_run", SessionRunInputSchema, input), validateCwd)
 
 // 8. session_respond_permission
 const RespondPermissionInputSchema = Schema.Struct({

@@ -97,7 +97,9 @@ const mapSessionRefused = (failure: SessionRefused): OperationFailure => {
 }
 
 const mapOpenFailed = (failure: OpenFailed): OperationFailure =>
-  new TargetUnavailable({ message: failure.message, code: failure.reason })
+  failure.reason === "workspace_denied"
+    ? new InvalidInput({ message: failure.message })
+    : new TargetUnavailable({ message: failure.message, code: failure.reason })
 
 const mapAdmissionRefused = (failure: AdmissionRefused): OperationFailure =>
   new OperationDenied({ message: failure.message, reason: failure.reason })
@@ -106,6 +108,8 @@ const mapCloseFailed = (failure: CloseFailed): OperationFailure =>
   new PeerFailure({ code: failure.reason, message: failure.message })
 
 const mapRunFailed = (failure: RunFailed): OperationFailure => {
+  if (failure.code === "workspace_denied") return new InvalidInput({ message: failure.message })
+
   if (failure.uncertain === true) {
     return new DeliveryUncertain({ message: failure.message })
   }

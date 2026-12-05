@@ -97,6 +97,7 @@ const waitForExit = (child: ChildProcess): Effect.Effect<void> =>
 export interface SpawnOptions {
   readonly command: string
   readonly args: ReadonlyArray<string>
+  readonly env: Readonly<Record<string, string | undefined>>
   readonly endpoint: DaemonEndpoint
   readonly startTimeoutMs: number
   readonly socketPollMs: number
@@ -128,7 +129,11 @@ const spawnChild = (options: SpawnOptions): Effect.Effect<ChildProcess, HostUnav
     }
 
     try {
-      spawned = spawn(options.command, [...options.args], { detached: false, stdio: "ignore" })
+      spawned = spawn(options.command, [...options.args], {
+        detached: false,
+        stdio: "ignore",
+        env: options.env,
+      })
     } catch {
       fail(options.command + " could not be executed")
 

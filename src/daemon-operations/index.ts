@@ -43,11 +43,13 @@ import { Disclosure } from "../disclosure/index.ts"
 import { Dialect } from "../factory-dialect/index.ts"
 import type { Binding, DialectApi } from "../factory-dialect/index.ts"
 import { Guidance } from "../guidance/index.ts"
+import { Workspaces } from "../workspace/index.ts"
 import { bindEntries } from "./private/bind.ts"
 import {
   DAEMON_UNSERVED_METHODS,
   SESSION_OWNED_METHODS,
   TRANSPORT_METHODS,
+  UNVERIFIABLE_WORKSPACE_METHODS,
 } from "./private/entries.ts"
 
 // ---------------------------------------------------------------------------
@@ -88,14 +90,12 @@ export class DaemonFacetUnsupported extends Schema.TaggedError<DaemonFacetUnsupp
 /**
  * A verified daemon peer plus the operator and credential scope the
  * installation permits. `peerId` is opaque installation identity; it never
- * doubles as proof of access. `allowUnverifiedDaemonAuthority` is the
- * explicit operator opt-in mirroring `--allow-unverified-daemon-authority`.
+ * doubles as proof of access.
  * `servedMethods`, when present, restricts binding to that subset of the
  * reviewed served methods — a test or embedding can install a narrow peer.
  */
 export interface DaemonInstallation {
   readonly peerId: string
-  readonly allowUnverifiedDaemonAuthority?: boolean
   readonly guidanceRequired?: boolean
   readonly servedMethods?: ReadonlySet<string>
 }
@@ -135,7 +135,8 @@ export class DaemonOperations extends Context.Service<DaemonOperations, DaemonOp
 
 /**
  * Resolves the reviewed, served bindings this installation may publish.
- * Session-owned methods, unserved exec reads and the transport handshake are
+ * Session-owned methods, unserved exec reads, Git mutations without a
+ * workspace input, and the transport handshake are
  * excluded before the peer's own restriction is applied. A peer override
  * naming anything outside the reviewed served set fails with
  * `UnsupportedBinding`: the installation asked for a binding this module
@@ -149,7 +150,8 @@ const resolveBindings = (
     const excluded = (method: string): boolean =>
       SESSION_OWNED_METHODS.has(method) ||
       DAEMON_UNSERVED_METHODS.has(method) ||
-      TRANSPORT_METHODS.has(method)
+      TRANSPORT_METHODS.has(method) ||
+      UNVERIFIABLE_WORKSPACE_METHODS.has(method)
 
     const candidates = dialect.reviewedMethods().filter((method) => !excluded(method))
 
@@ -208,7 +210,7 @@ const resolveBindings = (
 export const daemonOperationsLayer: Layer.Layer<
   DaemonOperations,
   never,
-  Capabilities | DaemonLink | Dialect | Authority | Disclosure | Guidance | Callers
+  Capabilities | DaemonLink | Dialect | Authority | Disclosure | Guidance | Callers | Workspaces
 > = Layer.effect(
   DaemonOperations,
   Effect.gen(function* () {
@@ -216,6 +218,7 @@ export const daemonOperationsLayer: Layer.Layer<
     const link = yield* DaemonLink
     const dialect = yield* Dialect
     const authority = yield* Authority
+    const workspaces = yield* Workspaces
 
     /*
      * Caller admission, disclosure release and guidance receipts are reached
@@ -233,7 +236,6 @@ export const daemonOperationsLayer: Layer.Layer<
 
         const installation = {
           peerId: peer.peerId,
-          allowUnverifiedDaemonAuthority: peer.allowUnverifiedDaemonAuthority ?? false,
           guidanceRequired: peer.guidanceRequired ?? true,
           servedMethods: peer.servedMethods,
         }
@@ -249,6 +251,7 @@ export const daemonOperationsLayer: Layer.Layer<
 
         return bindEntries(
           capabilities,
+          workspaces,
           link,
           installation,
           authority.ceiling(),

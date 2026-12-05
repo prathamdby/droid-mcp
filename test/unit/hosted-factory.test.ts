@@ -285,7 +285,7 @@ describe("hosted installation validation", () => {
     expect(error).toBeInstanceOf(HostedUnavailable)
 
     if (error instanceof HostedUnavailable) {
-      expect(error.reason).toBe("invalid-scheme")
+      expect(error.reason).toBe("invalid-origin")
     }
   })
 
@@ -1490,7 +1490,6 @@ describe("path segment encoding", () => {
     const sent: Array<string> = []
 
     const transport: HostedTransport = {
-      secretValues: () => Effect.succeed([]),
       send: (request) => {
         sent.push(request.path)
 
@@ -1508,5 +1507,114 @@ describe("path segment encoding", () => {
 
     expect(sent).toEqual([])
     expect(failure).toBeInstanceOf(InvalidInput)
+  })
+})
+
+describe("hosted disclosure before representation changes", () => {
+  it("protects the normalized values used on the wire", async () => {
+    const services = makeServices()
+    const extra = "synthetic-hosted-credential"
+
+    const site = installation(api, {
+      headers: { "x-test": " " + extra + " " },
+      credential: () => Effect.succeed(" " + CREDENTIAL + " "),
+      fetch: async (_url, request) => {
+        expect(request.headers["authorization"]).toBe("Bearer " + CREDENTIAL)
+        expect(request.headers["x-test"]).toBe(extra)
+
+        return Response.json({ echo: CREDENTIAL + " " + extra })
+      },
+    })
+
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, site)))
+    const who = makeInvocation(services.callers, "normalized-secrets")
+
+    const result = await runEffect(invokeJson(services, catalog, who, "rest_list_computers", {}))
+
+    expect(jsonOf(expectSuccess(result))).toMatchObject({ echo: "[REDACTED] [REDACTED]" })
+  })
+
+  it("refuses binary bytes carrying the request credential before base64 encoding", async () => {
+    const services = makeServices()
+    const bytes = "binary:" + CREDENTIAL
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              new Response(bytes, { headers: { "content-type": "application/zip" } }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "binary-disclosure")
+
+    const failure = expectFailure(
+      await runEffect(
+        invokeJson(services, catalog, who, "rest_export_wiki_run", { wikiRunId: "archive" }),
+      ),
+    )
+
+    expect(failure).toMatchObject({ code: "protected_bytes" })
+    expect(JSON.stringify(failure)).not.toContain(CREDENTIAL)
+    expect(JSON.stringify(failure)).not.toContain(Buffer.from(bytes).toString("base64"))
+  })
+
+  it("keeps the binary envelope for clean bytes", async () => {
+    const services = makeServices()
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              new Response("clean", { headers: { "content-type": "application/zip" } }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "clean-binary")
+
+    const released = expectSuccess(
+      await runEffect(
+        invokeJson(services, catalog, who, "rest_export_wiki_run", { wikiRunId: "archive" }),
+      ),
+    )
+
+    expect(jsonOf(released)).toEqual({
+      encoding: "base64",
+      contentType: "application/zip",
+      sizeBytes: 5,
+      data: "Y2xlYW4=",
+    })
+  })
+
+  it("omits oversized error detail whole even if the credential straddles the cap", async () => {
+    const services = makeServices()
+
+    const catalog = expectSuccess(
+      await runEffect(
+        bindCatalog(
+          services,
+          installation(api, {
+            fetch: async () =>
+              Response.json({ detail: "x".repeat(497) + CREDENTIAL }, { status: 400 }),
+          }),
+        ),
+      ),
+    )
+
+    const who = makeInvocation(services.callers, "detail-boundary")
+
+    const failure = expectFailure(
+      await runEffect(invokeJson(services, catalog, who, "rest_list_computers", {})),
+    )
+
+    expect(failure.message).toBe("rest_list_computers was rejected by the hosted API (HTTP 400)")
   })
 })

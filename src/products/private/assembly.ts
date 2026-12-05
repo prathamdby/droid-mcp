@@ -16,7 +16,7 @@ import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Scope from "effect/Scope"
 
-import { artifactsLayer } from "../../artifacts/index.ts"
+import { artifactsLayer, DEFAULT_AGGREGATE_BYTE_LIMIT } from "../../artifacts/index.ts"
 import { authorityLayer } from "../../authority/index.ts"
 import { Callers, callersLayer } from "../../caller/index.ts"
 import { Capabilities, capabilitiesLayer } from "../../capabilities/index.ts"
@@ -59,12 +59,16 @@ export interface Assembly {
 /**
  * Builds one scoped pipeline, loading only the configured providers.
  */
-export const assemblePipeline = async (options: AssemblyOptions): Promise<Assembly> => {
+export const assemblePipeline = async (
+  options: AssemblyOptions,
+  httpBearerKeys: ReadonlyArray<string> = [],
+): Promise<Assembly> => {
   const scope = Effect.runSync(Scope.make())
 
   const sharedSessions = options.sharedSessions ?? false
   const guidanceRequired = options.guidanceRequired ?? true
   const maxAutonomy = options.maxAutonomy ?? "medium"
+  const readOnly = options.readOnly ?? false
 
   // `FACTORY_API_KEY` has exactly one owner: a nonblank configured key merged
   // last over `droidEnv`. Whitespace-only keys count as unset, matching the
@@ -82,12 +86,24 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
 
   const childKey = mergedEnv?.["FACTORY_API_KEY"]
 
+  const baseEnv = {
+    PATH: process.env["PATH"],
+    HOME: process.env["HOME"],
+    LANG: process.env["LANG"],
+    TERM: process.env["TERM"],
+  }
+
   const disclosureLive = disclosureLayer({
-    protectedValues: childKey === undefined || childKey.length === 0 ? [] : [childKey],
+    protectedValues: [
+      ...httpBearerKeys,
+      ...(childKey === undefined ? [] : [childKey]),
+      ...(options.daemonAuth?.apiKey === undefined ? [] : [options.daemonAuth.apiKey]),
+    ],
   })
 
   const authorityLive = authorityLayer({
     maxAutonomy,
+    readOnly,
     allowUnverifiedDaemonAuthority: options.allowUnverifiedDaemonAuthority,
   })
 
@@ -112,7 +128,12 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
   const capabilitiesLive = Layer.provideMerge(capabilitiesLayer, baseDeps)
   const decisionsLive = Layer.provideMerge(decisionsLayer, baseDeps)
   const observationsLive = Layer.provideMerge(observationsLayer, baseDeps)
-  const artifactsLive = Layer.provideMerge(artifactsLayer(), disclosureLive)
+
+  const callerByteLimit = Math.floor(
+    DEFAULT_AGGREGATE_BYTE_LIMIT / Math.max(1, new Set(httpBearerKeys).size),
+  )
+
+  const artifactsLive = Layer.provideMerge(artifactsLayer({ callerByteLimit }), disclosureLive)
 
   const localLive = Layer.provideMerge(
     localExecLayer({
@@ -120,12 +141,7 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
       args: options.droidArgs,
       // The composition root is the only place ambient process configuration
       // enters the system; local-exec itself stays free of `process.env`.
-      baseEnv: {
-        PATH: process.env["PATH"],
-        HOME: process.env["HOME"],
-        LANG: process.env["LANG"],
-        TERM: process.env["TERM"],
-      },
+      baseEnv,
       env: mergedEnv,
     }),
     baseDeps,
@@ -167,6 +183,7 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
           endpoint: options.daemonEndpoint,
           auth: options.daemonAuth,
           spawn: options.daemonSpawn,
+          baseEnv,
         }),
         providerDeps,
       )
@@ -180,7 +197,6 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
 
           return yield* daemon.entries({
             peerId: "daemon",
-            allowUnverifiedDaemonAuthority: options.allowUnverifiedDaemonAuthority ?? false,
             guidanceRequired,
             servedMethods: options.daemonServedMethods,
           })
@@ -245,7 +261,7 @@ export const assemblePipeline = async (options: AssemblyOptions): Promise<Assemb
         const presentation = yield* Presentation
 
         const allEntries = [
-          bindServerInfo(capabilities, maxAutonomy, () => view),
+          bindServerInfo(capabilities, maxAutonomy, readOnly, () => view),
           bindSkillRead(capabilities, guidance),
           ...sessions.entries(),
           ...providerEntries,

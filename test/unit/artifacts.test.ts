@@ -33,6 +33,7 @@ import {
 
 const makeServices = (options?: {
   readonly aggregateByteLimit?: number
+  readonly callerByteLimit?: number
   readonly singleValueByteLimit?: number
   readonly ttlMs?: number
   readonly now?: () => number
@@ -504,6 +505,36 @@ describe("single-value retention bound", () => {
 })
 
 describe("aggregate eviction", () => {
+  it("evicts only the writing caller's oldest continuation under pressure", async () => {
+    const { artifacts, disclosure } = makeServices({
+      aggregateByteLimit: 2_600,
+      callerByteLimit: 1_300,
+    })
+
+    const alice = trustedCaller("isolated-alice")
+    const bob = trustedCaller("isolated-bob")
+
+    const retain = async (caller: Caller, marker: string) => {
+      const value = await releaseJson(disclosure, marker.repeat(1_200), String(caller.id))
+
+      return expectPreview(await runEffect(artifacts.present(caller, value, { maxBytes: 128 })))
+    }
+
+    const bobRef = await retain(bob, "b")
+    const oldAlice = await retain(alice, "a")
+    const newAlice = await retain(alice, "z")
+
+    expect(await runEffect(artifacts.read(bob, bobRef.ref, { offset: 0 }))).toMatchObject({
+      chunk: expect.stringContaining("bbb"),
+    })
+    expect(await runEffect(artifacts.read(alice, newAlice.ref, { offset: 0 }))).toMatchObject({
+      chunk: expect.stringContaining("zzz"),
+    })
+    expect(
+      Exit.isFailure(Effect.runSyncExit(artifacts.read(alice, oldAlice.ref, { offset: 0 }))),
+    ).toBe(true)
+  })
+
   it("refuses oversized entries and recovery refs without evicting entries that fit", async () => {
     const { artifacts, disclosure } = makeServices({
       aggregateByteLimit: 1_200,

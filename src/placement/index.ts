@@ -55,7 +55,7 @@ import type {
   LocalWorkRef,
   PeerLost,
 } from "../local-exec/index.ts"
-import { Workspaces } from "../workspace/index.ts"
+import { RootDenied, Workspaces } from "../workspace/index.ts"
 import type { WorkspaceIntent, WorkspaceView } from "../workspace/index.ts"
 
 // ---------------------------------------------------------------------------
@@ -680,15 +680,23 @@ export const placementLayer = (
             )
           }
 
-          const workspaceLease = yield* workspaces.acquire(caller, workspaceIntent).pipe(
-            Effect.mapError(
-              (failure) =>
-                new OpenFailed({
-                  message: failure.message,
-                  reason: "workspace_unavailable",
-                }),
-            ),
-          )
+          const workspaceLease = yield* workspaces
+            .acquire(
+              caller,
+              workspaceIntent.kind === "borrowed"
+                ? { ...workspaceIntent, canonical: true }
+                : workspaceIntent,
+            )
+            .pipe(
+              Effect.mapError(
+                (failure) =>
+                  new OpenFailed({
+                    message: failure.message,
+                    reason:
+                      failure instanceof RootDenied ? "workspace_denied" : "workspace_unavailable",
+                  }),
+              ),
+            )
 
           const releaseWorkspace = Effect.orElseSucceed(
             workspaces.release(workspaceLease),

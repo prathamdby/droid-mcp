@@ -31,6 +31,7 @@ export interface Received {
   readonly status: number
   readonly contentType: string | null
   readonly bytes: Uint8Array
+  readonly sensitiveValues: ReadonlyArray<string>
 }
 
 export type SendFailure =
@@ -54,14 +55,6 @@ export interface HostedTransport {
     request: HostedHttpRequest,
     maxBytes: number,
   ) => Effect.Effect<Received, SendFailure>
-  /**
-   * The secret values currently in scope for this transport: the resolved
-   * credential plus any static sensitive values. Error detail crossing back
-   * from the peer is scrubbed against these before it enters a failure
-   * message, so a peer echoing the credential cannot smuggle it into a
-   * diagnostic.
-   */
-  readonly secretValues: () => Effect.Effect<ReadonlyArray<string>>
 }
 
 /** Responses are capped before they are buffered; nothing upstream needs more. */
@@ -170,26 +163,10 @@ export const buildTransport = (origin: string, options: TransportOptions): Hoste
   const staticHeaders: Record<string, string> = {}
 
   for (const [name, value] of Object.entries(options.headers ?? {})) {
-    if (!RESERVED_HEADERS.has(name.toLowerCase())) staticHeaders[name] = value
+    if (!RESERVED_HEADERS.has(name.toLowerCase())) staticHeaders[name.toLowerCase()] = value.trim()
   }
 
   return {
-    secretValues: () =>
-      Effect.map(
-        options.credential === undefined ? Effect.succeed(undefined) : options.credential(),
-        (credential) => {
-          const values: Array<string> = [...(options.sensitiveValues ?? [])]
-
-          if (credential !== undefined && credential.length > 0) values.push(credential)
-
-          for (const value of Object.values(options.headers ?? {})) {
-            if (value.length > 0) values.push(value)
-          }
-
-          return values
-        },
-      ),
-
     send: (request, maxBytes) =>
       Effect.gen(function* () {
         const url = urlFor(origin, request.path, request.query)
@@ -199,8 +176,8 @@ export const buildTransport = (origin: string, options: TransportOptions): Hoste
           return yield* Effect.fail<SendFailure>({ kind: "unreachable" })
         }
 
-        const credential =
-          options.credential === undefined ? undefined : yield* options.credential()
+        const supplied = options.credential === undefined ? undefined : yield* options.credential()
+        const credential = supplied?.trim()
 
         const headers: RequestHeaders = {
           ...staticHeaders,
@@ -248,7 +225,19 @@ export const buildTransport = (origin: string, options: TransportOptions): Hoste
           return yield* Effect.fail<SendFailure>({ kind: "oversized", status: exchange.status })
         }
 
-        return { status: exchange.status, contentType: exchange.contentType, bytes: exchange.bytes }
+        const sensitiveValues = [
+          ...(options.sensitiveValues ?? []),
+          ...Object.values(staticHeaders),
+        ]
+
+        if (credential !== undefined) sensitiveValues.push(credential)
+
+        return {
+          status: exchange.status,
+          contentType: exchange.contentType,
+          bytes: exchange.bytes,
+          sensitiveValues,
+        }
       }),
   }
 }
@@ -280,9 +269,5 @@ export const errorDetailOf = (json: Schema.Json | undefined): string | undefined
 
   if (!Predicate.isString(detail) || detail.trim().length === 0) return undefined
 
-  const trimmed = detail.trim()
-
-  return trimmed.length <= DETAIL_MAX_LENGTH
-    ? trimmed
-    : trimmed.slice(0, DETAIL_MAX_LENGTH - 1) + "…"
+  return detail.length <= DETAIL_MAX_LENGTH ? detail : undefined
 }

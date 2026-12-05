@@ -151,7 +151,7 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
     "daemon-operations",
     spec(
       3,
-      "which operations the daemon serves, their replay restrictions and their enforceable settings",
+      "which operations the daemon serves, their workspace inputs, replay restrictions and enforceable settings",
       [
         "capabilities",
         "daemon-link",
@@ -160,6 +160,7 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
         "caller",
         "disclosure",
         "guidance",
+        "workspace",
       ],
     ),
   ],
@@ -168,7 +169,15 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
     spec(
       3,
       "which hosted operations exist at the configured origin and how their REST shapes are bound",
-      ["capabilities", "authority", "caller", "disclosure", "custody", "guidance"],
+      [
+        "capabilities",
+        "authority",
+        "caller",
+        "disclosure",
+        "custody",
+        "guidance",
+        "factory-dialect",
+      ],
     ),
   ],
   [
@@ -177,6 +186,7 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
       3,
       "which Context operations exist at the configured origin and how spaces, documents and session records are bound",
       [
+        "factory-dialect",
         "capabilities",
         "authority",
         "caller",

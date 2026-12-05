@@ -11,6 +11,7 @@ export type ProductProfile = "compact" | "full"
 
 /** Options every product assembly shares. */
 export interface AssemblyOptions {
+  readonly readOnly?: boolean | undefined
   /** Hard autonomy cap for every authority decision; defaults to `medium`. */
   readonly maxAutonomy?: AutonomyLevel | undefined
   /**

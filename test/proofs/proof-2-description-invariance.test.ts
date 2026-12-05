@@ -198,6 +198,7 @@ const buildServices = (daemon: FakeDaemon, sandbox: string): ProofServices => {
   const daemonOperationsLive = Layer.provideMerge(
     daemonOperationsLayer,
     Layer.mergeAll(
+      workspacesLive,
       capabilitiesLive,
       linkLive,
       dialectLayer,
@@ -673,11 +674,11 @@ describe("structural proof 2: replace every operation description", () => {
         const rows = matrixRows(sandbox, spaceId)
 
         const requiresGuidanceOf = (id: string): boolean => {
-          const snapshot = baselineRoster.descriptions.find((entry) => entry.id === id)
+          const bound = allEntries.find((entry) => entry.facts.id === id)
 
-          if (snapshot === undefined) throw new Error("matrix names an uninstalled operation")
+          if (bound === undefined) throw new Error("matrix names an uninstalled operation")
 
-          return snapshot.requiresGuidance
+          return bound.facts.prerequisite !== undefined
         }
 
         const gatedIds = rows
@@ -706,7 +707,11 @@ describe("structural proof 2: replace every operation description", () => {
         }
 
         const unguidedExpectation = (row: MatrixRow): string =>
-          requiresGuidanceOf(row.id) ? "GuidanceRequired" : "ok"
+          isUnverifiableRow(row)
+            ? "authority_unverifiable"
+            : requiresGuidanceOf(row.id)
+              ? "GuidanceRequired"
+              : "ok"
 
         const invokeCases: ReadonlyArray<InvokeCase> = [
           {
@@ -868,6 +873,8 @@ describe("structural proof 2: replace every operation description", () => {
         const presentedOutcome = (row: MatrixRow, who: Invocation): ExpectedCallOutcome => {
           const failed = (code: string): ExpectedCallOutcome => ({ kind: "fail", code })
 
+          if (isUnverifiableRow(row)) return failed("unknown_operation")
+
           if (isInvalidInputRow(row)) return failed("invalid_arguments")
 
           if (who === unacknowledged && requiresGuidanceOf(row.id)) {
@@ -875,8 +882,6 @@ describe("structural proof 2: replace every operation description", () => {
           }
 
           if (isAutonomyRow(row)) return failed("denied")
-
-          if (isUnverifiableRow(row)) return failed("authority_unverifiable")
 
           return { kind: "presented" }
         }

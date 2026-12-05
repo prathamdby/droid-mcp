@@ -8,7 +8,6 @@
 import { Buffer } from "node:buffer"
 
 import * as Effect from "effect/Effect"
-import * as Match from "effect/Match"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
@@ -34,7 +33,8 @@ import type {
   OperationFailure,
   ReplayPolicy,
 } from "../../capabilities/index.ts"
-import { ReleasePayload } from "../../disclosure/index.ts"
+import { ReleasePayload, releasedPayload } from "../../disclosure/index.ts"
+import type { DisclosureApi, MediaPayload } from "../../disclosure/index.ts"
 import {
   decodeReplyJson,
   defaultFetch,
@@ -52,6 +52,7 @@ import { encodePathSegment, isJsonObject, unicodeProblem } from "./wire.ts"
 
 export interface OperationContext {
   readonly origin: string
+  readonly disclosure: DisclosureApi
   readonly timeoutMs: number
   readonly headers?: Readonly<Record<string, string>>
   readonly credential?: () => Effect.Effect<string | undefined>
@@ -168,24 +169,24 @@ const statusFailure = (
  */
 export type HostedOutcome =
   | { readonly kind: "empty" }
-  | { readonly kind: "null" }
-  | { readonly kind: "json"; readonly value: Schema.Json }
-  | { readonly kind: "binary"; readonly envelope: JsonBinaryEnvelope }
-
-export interface JsonBinaryEnvelope {
-  readonly encoding: "base64"
-  readonly contentType: string
-  readonly sizeBytes: number
-  readonly data: string
-}
+  | {
+      readonly kind: "json"
+      readonly value: Schema.Json
+      readonly sensitiveValues: ReadonlyArray<string>
+    }
+  | {
+      readonly kind: "binary"
+      readonly media: MediaPayload
+      readonly sensitiveValues: ReadonlyArray<string>
+    }
 
 const EMPTY: HostedOutcome = { kind: "empty" }
-const NULL: HostedOutcome = { kind: "null" }
 
 interface ExchangeReceived {
   readonly status: number
   readonly bytes: Uint8Array
   readonly contentType: string | null
+  readonly sensitiveValues: ReadonlyArray<string>
 }
 
 type HostedRequest = Omit<HostedHttpRequest, "acceptBinary" | "path"> & {
@@ -207,16 +208,14 @@ export const exchange = (
 
   const path = request.path
 
-  return transport.secretValues().pipe(
-    Effect.flatMap((secrets) =>
-      transport.send({ ...request, path }, RESPONSE_MAX_BYTES).pipe(
-        Effect.mapError((failure) => sendFailure(operation, failure)),
-        Effect.flatMap((received) =>
-          received.status >= 200 && received.status < 300
-            ? Effect.succeed(received)
-            : Effect.fail(statusFailure(operation, received.status, received.bytes, secrets)),
-        ),
-      ),
+  return transport.send({ ...request, path }, RESPONSE_MAX_BYTES).pipe(
+    Effect.mapError((failure) => sendFailure(operation, failure)),
+    Effect.flatMap((received) =>
+      received.status >= 200 && received.status < 300
+        ? Effect.succeed(received)
+        : Effect.fail(
+            statusFailure(operation, received.status, received.bytes, received.sensitiveValues),
+          ),
     ),
   )
 }
@@ -249,7 +248,11 @@ export const jsonOutcome = (
         return Effect.fail(badReply(operation, "the body is not valid JSON"))
       }
 
-      return Effect.succeed(json === null ? NULL : { kind: "json", value: json })
+      return Effect.succeed({
+        kind: "json",
+        value: json,
+        sensitiveValues: received.sensitiveValues,
+      })
     },
   )
 
@@ -282,12 +285,11 @@ export const jsonOrBinaryOutcome = (
       if (!isJsonContentType(received.contentType)) {
         return Effect.succeed({
           kind: "binary",
-          envelope: {
-            encoding: "base64",
+          media: {
             contentType: received.contentType ?? "application/octet-stream",
-            sizeBytes: received.bytes.byteLength,
-            data: Buffer.from(received.bytes).toString("base64"),
+            bytes: received.bytes,
           },
+          sensitiveValues: received.sensitiveValues,
         })
       }
 
@@ -297,7 +299,11 @@ export const jsonOrBinaryOutcome = (
         return Effect.fail(badReply(operation, "the body is not valid JSON"))
       }
 
-      return Effect.succeed(json === null ? NULL : { kind: "json", value: json })
+      return Effect.succeed({
+        kind: "json",
+        value: json,
+        sensitiveValues: received.sensitiveValues,
+      })
     },
   )
 
@@ -419,49 +425,6 @@ export interface OperationParts<I> {
  * a base64 envelope object, and every other reply passes through as the JSON
  * the peer sent.
  */
-const scrubFailure = (failure: Failure, secrets: ReadonlyArray<string>): Failure => {
-  if (secrets.length === 0) return failure
-
-  const clean = (value: string): string => scrubText(value, secrets, "[REDACTED]")
-
-  const cleanOpt = (value: string | undefined): string | undefined =>
-    value === undefined ? undefined : clean(value)
-
-  return Match.value(failure).pipe(
-    Match.tag(
-      "PeerFailure",
-      (err) =>
-        new PeerFailure({
-          code: err.code,
-          message: clean(err.message),
-          detail: cleanOpt(err.detail),
-        }),
-    ),
-    Match.tag(
-      "OperationDenied",
-      (err) => new OperationDenied({ message: clean(err.message), reason: err.reason }),
-    ),
-    Match.tag(
-      "TargetUnavailable",
-      (err) => new TargetUnavailable({ message: clean(err.message), code: err.code }),
-    ),
-    Match.tag(
-      "MalformedPeerReply",
-      (err) =>
-        new MalformedPeerReply({ message: clean(err.message), detail: cleanOpt(err.detail) }),
-    ),
-    Match.tag(
-      "DeliveryUncertain",
-      (err) => new DeliveryUncertain({ message: clean(err.message), detail: cleanOpt(err.detail) }),
-    ),
-    Match.tag(
-      "InvalidInput",
-      (err) => new InvalidInput({ message: clean(err.message), detail: cleanOpt(err.detail) }),
-    ),
-    Match.orElse((err) => err),
-  )
-}
-
 export const hostedOperation = <I>(
   ctx: OperationContext,
   parts: OperationParts<I>,
@@ -485,41 +448,67 @@ export const hostedOperation = <I>(
     decode: parts.decode,
     target: parts.target,
     demand: parts.demand ?? (() => ({ effect: parts.effect })),
-    perform: (_grant, input) => {
-      const declared = parts.sensitiveValues === undefined ? [] : parts.sensitiveValues(input)
+    sensitiveInputValues: parts.sensitiveValues,
+    perform: (_grant, input, who, protect) =>
+      Effect.gen(function* () {
+        const output = yield* parts.perform(input)
 
-      return parts.perform(input).pipe(Effect.mapError((err) => scrubFailure(err, declared)))
-    },
-    classify: (input, output) => {
-      const declared = parts.sensitiveValues === undefined ? [] : parts.sensitiveValues(input)
-      const sensitiveValues = [...ctx.sensitiveValues, ...declared]
+        if (output.kind === "empty") return output
 
-      if (output.kind === "empty") {
-        return { payload: ReleasePayload.Empty(), sensitiveValues }
-      }
+        yield* protect(output.sensitiveValues)
 
-      if (output.kind === "null") {
-        return { payload: ReleasePayload.JsonValue({ value: null }), sensitiveValues }
-      }
+        if (output.kind === "json") return output
 
-      if (output.kind === "binary") {
-        const envelope: Schema.Json = {
-          encoding: output.envelope.encoding,
-          contentType: output.envelope.contentType,
-          sizeBytes: output.envelope.sizeBytes,
-          data: output.envelope.data,
+        const audience = yield* ctx.disclosure.audience("client", String(who.caller.id))
+
+        const released = yield* ctx.disclosure
+          .release(
+            {
+              payload: ReleasePayload.Media({ media: output.media }),
+              sensitiveValues: [
+                ...output.sensitiveValues,
+                ...(parts.sensitiveValues?.(input) ?? []),
+              ],
+            },
+            audience,
+          )
+          .pipe(
+            Effect.mapError(
+              () =>
+                new PeerFailure({
+                  message: "the hosted file cannot cross the disclosure boundary",
+                  code: "protected_bytes",
+                }),
+            ),
+          )
+
+        const payload = releasedPayload(released)
+
+        if (!ReleasePayload.$is("Media")(payload)) {
+          return yield* badReply(parts.id, "expected binary content")
         }
 
-        return { payload: ReleasePayload.JsonValue({ value: envelope }), sensitiveValues }
-      }
+        return {
+          kind: "json" as const,
+          value: {
+            encoding: "base64",
+            contentType: payload.media.contentType,
+            sizeBytes: payload.media.bytes.byteLength,
+            data: Buffer.from(payload.media.bytes).toString("base64"),
+          },
+          sensitiveValues: output.sensitiveValues,
+        }
+      }),
+    classify: (_input, output) => {
+      if (output.kind !== "json") return { payload: ReleasePayload.Empty() }
 
       if (parts.withKeyNotice === true && isJsonObject(output.value)) {
         const noticed: Schema.Json = { ...output.value, notice: KEY_NOTICE }
 
-        return { payload: ReleasePayload.JsonValue({ value: noticed }), sensitiveValues }
+        return { payload: ReleasePayload.JsonValue({ value: noticed }) }
       }
 
-      return { payload: ReleasePayload.JsonValue({ value: output.value }), sensitiveValues }
+      return { payload: ReleasePayload.JsonValue({ value: output.value }) }
     },
   }
 }

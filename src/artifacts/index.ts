@@ -124,6 +124,7 @@ export interface Page {
 
 export interface ArtifactsOptions {
   readonly aggregateByteLimit?: number
+  readonly callerByteLimit?: number
   readonly singleValueByteLimit?: number
   readonly ttlMs?: number
   readonly now?: () => number
@@ -406,6 +407,7 @@ export const artifactsLayer = (
 
       const store = openArtifactStore<StoredArtifact>({
         aggregateByteLimit,
+        callerByteLimit: options?.callerByteLimit ?? aggregateByteLimit,
         singleValueByteLimit,
         now,
       })
@@ -418,6 +420,7 @@ export const artifactsLayer = (
         const ref = mintRef()
 
         const inserted = store.insert(
+          String(caller.id),
           ref,
           {
             owner: caller,
@@ -503,7 +506,10 @@ export const artifactsLayer = (
 
             return yield* Effect.fail(
               new ArtifactTooLarge({
-                message: `encoded value of ${bytes} bytes exceeds the retention limit of ${limit} bytes and was not retained`,
+                message:
+                  bytes > limit
+                    ? `encoded value of ${bytes} bytes exceeds the retention limit of ${limit} bytes and was not retained`
+                    : "the shared retention ceiling is full; the value was not retained",
                 bytes,
                 limit,
               }),

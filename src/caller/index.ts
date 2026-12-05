@@ -189,8 +189,6 @@ export interface BearerVerifier {
 
 const BEARER_PREFIX = "bearer "
 
-const sha256Hex = (value: string): string => createHash("sha256").update(value).digest("hex")
-
 const sha256Bytes = (value: string): Buffer => createHash("sha256").update(value).digest()
 
 /**
@@ -219,13 +217,11 @@ export const createBearerVerifier = (keys: ReadonlyArray<string>): BearerVerifie
 
       const candidate = sha256Bytes(presented)
 
-      for (const digest of digests) {
-        if (timingSafeEqual(digest, candidate)) {
-          return Option.some(bearerEvidence(sha256Hex(presented)))
-        }
-      }
+      let matched = 0
 
-      return Option.none()
+      for (const digest of digests) matched |= Number(timingSafeEqual(digest, candidate))
+
+      return matched === 0 ? Option.none() : Option.some(bearerEvidence(candidate.toString("hex")))
     },
   }
 }

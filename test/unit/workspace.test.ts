@@ -420,7 +420,7 @@ describe("ephemeral isolated checkout", () => {
 })
 
 describe("persistent isolated checkout", () => {
-  it("creates a real checkout and leaves it in place on scope close", async () => {
+  it("rolls back a provisional persistent checkout and its new branch on scope close", async () => {
     const repo = makeRepo("repo-persistent")
 
     let acquiredPath = ""
@@ -430,6 +430,7 @@ describe("persistent isolated checkout", () => {
         const lease = yield* workspaces.acquire(caller, {
           kind: "persistent",
           repoPath: repo,
+          newBranch: "feature/provisional",
         })
 
         const view = yield* workspaces.describe(lease)
@@ -442,10 +443,11 @@ describe("persistent isolated checkout", () => {
       }),
     )
 
-    expect(existsSync(acquiredPath)).toBe(true)
+    expect(existsSync(acquiredPath)).toBe(false)
+    expect(gitIn(repo, ["branch", "--list", "feature/provisional"])).toBe("")
   })
 
-  it("release does not delete the persistent checkout", async () => {
+  it("release does not delete an adopted persistent checkout", async () => {
     const repo = makeRepo("repo-persist-release")
 
     const { result: lease } = await withOpenScope(
@@ -453,7 +455,9 @@ describe("persistent isolated checkout", () => {
     )
 
     const view = await Effect.runPromise(workspaces.describe(lease))
+    const lifetime = await Effect.runPromise(custodyApi.createLifetime("session"))
 
+    await Effect.runPromise(workspaces.adopt(lease, lifetime))
     await Effect.runPromise(workspaces.release(lease))
 
     expect(existsSync(view.acquiredPath)).toBe(true)
@@ -647,6 +651,73 @@ describe("closed leases", () => {
 })
 
 describe("acquisition identity", () => {
+  it("checks the Git root when discovery walks above the requested directory", async () => {
+    const repo = makeRepo("repo-outside-roots")
+    const cwd = join(repo, "admitted-child")
+
+    mkdirSync(cwd)
+    provision([cwd])
+
+    const failure = await runScoped(
+      captureFailure(
+        workspaces.acquire(caller, {
+          kind: "ephemeral",
+          repoPath: cwd,
+          newBranch: "never-created",
+        }),
+      ),
+    )
+
+    expect(failure).toBeInstanceOf(RootDenied)
+    expect(gitIn(repo, ["branch", "--list", "never-created"])).toBe("")
+  })
+
+  it("rolls back a branch and worktree when Git reports checkout failure", async () => {
+    const repo = makeRepo("repo-checkout-hook")
+
+    writeFileSync(join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o700,
+    })
+
+    const failed = await runScoped(
+      captureFailure(
+        workspaces.acquire(caller, {
+          kind: "persistent",
+          repoPath: repo,
+          newBranch: "failed-checkout",
+        }),
+      ),
+    )
+
+    expect(failed).toBeInstanceOf(CheckoutFailed)
+    expect(gitIn(repo, ["branch", "--list", "failed-checkout"])).toBe("")
+    expect(gitIn(repo, ["worktree", "list", "--porcelain"])).not.toContain(".workspace-checkouts")
+  })
+
+  it("rejects tag-only, revision-expression, and invalid branch targets without creating worktrees", async () => {
+    const repo = makeRepo("repo-exact-refs")
+
+    gitIn(repo, ["tag", "only-tag"])
+
+    for (const baseBranch of ["only-tag", "HEAD~0", ".hidden", "invalid@{ref"]) {
+      const failure = await runScoped(
+        captureFailure(
+          workspaces.acquire(caller, {
+            kind: "ephemeral",
+            repoPath: repo,
+            baseBranch,
+            newBranch: "never-created",
+          }),
+        ),
+      )
+
+      expect(failure).toBeInstanceOf(CheckoutFailed)
+    }
+
+    expect(gitIn(repo, ["branch", "--list", "never-created"])).toBe("")
+    expect(existsSync(join(repo, ".workspace-checkouts"))).toBe(false)
+  })
+
   it("the view carries the acquiring caller identity", async () => {
     const dir = join(sandbox, "identity-check")
 
@@ -674,7 +745,15 @@ describe("acquisition identity", () => {
           newBranch: "feature/pinned",
         })
 
-        return yield* workspaces.describe(lease)
+        const lifetime = yield* custodyApi.createLifetime("session")
+
+        yield* workspaces.adopt(lease, lifetime)
+
+        const view = yield* workspaces.describe(lease)
+
+        yield* custodyApi.drain(lifetime)
+
+        return view
       }),
     )
 

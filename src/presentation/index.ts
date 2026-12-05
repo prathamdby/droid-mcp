@@ -158,17 +158,23 @@ export const buildRoster = (
 ): OperationRoster => ({
   [rosterBrand]: true,
   catalog,
-  descriptions: entries.map((entry) => ({
-    id: entry.facts.id,
-    aliases: entry.facts.aliases ?? [],
-    family: entry.facts.family,
-    description: entry.facts.description,
-    inputSchema: entry.facts.inputSchema,
-    annotations: entry.facts.annotations,
-    effect: entry.facts.effect,
-    replay: entry.facts.replay,
-    requiresGuidance: entry.facts.prerequisite !== undefined,
-  })),
+  descriptions: entries.flatMap((entry) =>
+    entry.advertised
+      ? [
+          {
+            id: entry.facts.id,
+            aliases: entry.facts.aliases ?? [],
+            family: entry.facts.family,
+            description: entry.facts.description,
+            inputSchema: entry.facts.inputSchema,
+            annotations: entry.facts.annotations,
+            effect: entry.facts.effect,
+            replay: entry.facts.replay,
+            requiresGuidance: entry.facts.prerequisite !== undefined,
+          },
+        ]
+      : [],
+  ),
 })
 
 export interface ViewOptions {

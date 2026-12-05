@@ -28,6 +28,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Latch from "effect/Latch"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 
@@ -254,7 +255,9 @@ const runSupervisor = (cell: LeaseCell<never>): Effect.Effect<void, never> =>
             ? undefined
             : Cause.hasInterruptsOnly(outcome.cause)
               ? drainInvokeFailure(cell.name, "dispose_interrupted")
-              : drainInvokeFailure(cell.name, "dispose_failed")
+              : Option.getOrElse(Cause.findErrorOption(outcome.cause), () =>
+                  drainInvokeFailure(cell.name, "dispose_failed"),
+                )
 
           yield* Deferred.completeWith(settlement, Effect.succeed(failure))
         }),

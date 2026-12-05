@@ -913,6 +913,7 @@ const buildServices = (daemon: FakeDaemon, sandbox: string): ProofServices => {
   const daemonOperationsLive = Layer.provideMerge(
     daemonOperationsLayer,
     Layer.mergeAll(
+      workspacesLive,
       capabilitiesLive,
       linkLive,
       dialectLayer,
@@ -1298,7 +1299,7 @@ describe("structural proof 4: omit daemon-operations", () => {
 
         const childProbe = child.describeProbe
 
-        expect(parentDescribe.unknown).toEqual([])
+        expect(parentDescribe.unknown).toEqual(["droid_load_session"])
         expect([...childProbe.unknown].sort()).toEqual([
           "daemon_delete_cron",
           "daemon_list_models",

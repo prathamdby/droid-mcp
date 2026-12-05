@@ -1,7 +1,8 @@
-import { execFile, spawn } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { once } from "node:events"
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { request as requestHttp } from "node:http"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -215,6 +216,64 @@ const httpClient = (
 }
 
 describe("parseCliArgs", () => {
+  it("accepts only explicit read-only booleans and a presence-only flag", () => {
+    for (const value of ["true", "TRUE", "1"]) {
+      expect(parseCliArgs([], { DROID_MCP_READ_ONLY: value }).readOnly).toBe(true)
+    }
+
+    for (const value of ["false", "FaLsE", "0", ""]) {
+      expect(parseCliArgs([], { DROID_MCP_READ_ONLY: value }).readOnly).toBe(false)
+    }
+
+    for (const value of ["yes", "on", "2", "enabled", "maybe", " true "]) {
+      expect(() => parseCliArgs(["--read-only"], { DROID_MCP_READ_ONLY: value })).toThrow(
+        CliParseError,
+      )
+    }
+
+    expect(parseCliArgs(["--read-only"], {}).readOnly).toBe(true)
+    expect(() => parseCliArgs(["--read-only=false"], {})).toThrow(CliParseError)
+    expect(() => parseCliArgs(["--read-only", "false"], {})).toThrow(CliParseError)
+  })
+
+  it("rejects lossy endpoints and unusable startup credentials and paths", () => {
+    for (const url of [
+      "https://example.com/path",
+      "https://example.com/.",
+      "https://example.com/?",
+      "https://example.com/#",
+      "https://user@example.com",
+      "http://example.com",
+      "http://127.1",
+    ]) {
+      expect(() => parseCliArgs([], { FACTORY_BASE_URL: url })).toThrow(CliParseError)
+      expect(() => parseCliArgs([], { FACTORY_CONTEXT_BASE_URL: url })).toThrow(CliParseError)
+    }
+
+    expect(parseCliArgs([], { FACTORY_BASE_URL: "http://[::1]/" }).factoryBaseUrl).toBe(
+      "http://[::1]",
+    )
+
+    for (const url of [
+      "unix:relative.sock",
+      "http://localhost/x",
+      "ws://localhost?",
+      "ws://localhost#",
+    ]) {
+      expect(() => parseCliArgs(["--daemon-url", url], {})).toThrow(CliParseError)
+    }
+
+    for (const scheme of ["http", "ws"]) {
+      expect(parseCliArgs(["--daemon-url", scheme + "://localhost:80"], {}).daemonEndpoint).toEqual(
+        { host: "localhost", port: 80 },
+      )
+    }
+
+    expect(() => parseCliArgs([], { DROID_MCP_DROID_PATH: "  " })).toThrow(CliParseError)
+    expect(() => parseCliArgs([], { DROID_MCP_RUNTIME_DIR: "" })).toThrow(CliParseError)
+    expect(() => parseCliArgs(["--auth-token", " key "], {})).toThrow(CliParseError)
+  })
+
   it("defaults to compact stdio with both compatibility flags off", () => {
     expect(parseCliArgs([], {})).toMatchObject({
       command: "serve",
@@ -478,6 +537,130 @@ describe("parseCliArgs", () => {
 })
 
 describe("embedded", () => {
+  it("rejects relative and aliased cwd on session_create and session_run", async () => {
+    const alias = join(sandbox, "alias")
+
+    symlinkSync(sandbox, alias)
+
+    const runtime = await embedded({
+      ...localOptions(),
+      principal: "operator",
+      includeDaemon: false,
+      guidanceRequired: false,
+    })
+
+    try {
+      for (const operation of ["session_create", "session_run"]) {
+        const args: Readonly<Record<string, Schema.Json>> =
+          operation === "session_run" ? { prompt: "test" } : {}
+
+        for (const cwd of [".", alias]) {
+          const outcome = await runtime.invoke(operation, { ...args, cwd, autonomyLevel: "off" })
+
+          expect(outcome).toMatchObject({ ok: false, code: "invalid_arguments" })
+          expect(outcome).toHaveProperty("message", expect.stringContaining("canonical absolute"))
+        }
+      }
+
+      expect(embeddedValue(await runtime.invoke("session_list", {}))).toMatchObject({
+        sessions: [],
+      })
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  const initRepo = () => {
+    const git = (...args: ReadonlyArray<string>) =>
+      execFileSync("git", [...args], { cwd: sandbox, encoding: "utf8" }).trim()
+
+    git("init", "-b", "main")
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    )
+
+    return git
+  }
+
+  it("rolls back a persistent worktree and branch when local initialization fails", async () => {
+    const git = initRepo()
+
+    const runtime = await embedded({
+      ...localOptions(),
+      principal: "operator",
+      includeDaemon: false,
+      guidanceRequired: false,
+      droidArgs: ["-e", "process.exit(1)"],
+    })
+
+    try {
+      await expect(
+        runtime.invoke("session_create", {
+          cwd: sandbox,
+          autonomyLevel: "off",
+          worktree: true,
+          worktreeLifecycle: "persistent",
+          worktreeNewBranch: "rollback-me",
+        }),
+      ).resolves.toMatchObject({ ok: false })
+
+      expect(git("branch", "--list", "rollback-me")).toBe("")
+      expect(git("worktree", "list", "--porcelain")).not.toContain(".workspace-checkouts")
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("reports a real Git cleanup failure instead of a successful close", async () => {
+    const git = initRepo()
+
+    const runtime = await embedded({
+      ...localOptions(),
+      principal: "operator",
+      includeDaemon: false,
+      guidanceRequired: false,
+    })
+
+    try {
+      const created = await runtime.invoke("session_create", {
+        cwd: sandbox,
+        autonomyLevel: "off",
+        worktree: true,
+      })
+
+      const sessionId = text(record(embeddedValue(created)).sessionId)
+
+      const checkout = git("worktree", "list", "--porcelain")
+        .split("\n")
+        .find((line) => line.startsWith("worktree " + join(sandbox, ".workspace-checkouts")))
+
+      expect(checkout).toBeDefined()
+
+      if (checkout === undefined) throw new Error("expected opened checkout")
+
+      const path = checkout.slice("worktree ".length)
+
+      // A doubly forced removal can override a locked worktree. The server
+      // intentionally has only a single force and must surface Git's refusal.
+      git("worktree", "lock", path)
+
+      await expect(runtime.invoke("session_close", { sessionId })).resolves.toMatchObject({
+        ok: false,
+        message: expect.stringContaining("git could not remove the owned worktree"),
+      })
+      expect(existsSync(path)).toBe(true)
+    } finally {
+      await runtime.close()
+    }
+  })
+
   it("runs a local turn, reads events, omits the daemon and closes idempotently", async () => {
     const runtime = await embedded({
       ...localOptions(),
@@ -825,6 +1008,172 @@ describe("stdioServer", () => {
 })
 
 describe("httpServer", () => {
+  it("scrubs all configured bearer keys from a daemon peer reply for one caller", async () => {
+    const socketPath = join(sandbox, "bearer-disclosure.sock")
+
+    const daemon = await startFakeDaemon(socketPath, {
+      onRequest: ({ method }): ScriptedReply =>
+        method === "daemon.authenticate"
+          ? { result: { userId: "fixture-user", orgId: "fixture-org" } }
+          : {
+              result: {
+                sessions: [
+                  {
+                    sessionId: "fixture-session",
+                    hostId: "fixture-host",
+                    updatedAt: 1,
+                    workingState: "idle",
+                    cwd: ALICE + " and " + BOB,
+                  },
+                ],
+              },
+            },
+    })
+
+    try {
+      const server = await httpServer({
+        authTokens: TOKENS,
+        guidanceRequired: false,
+        daemonEndpoint: { socketPath },
+        daemonAuth: { apiKey: "daemon-fixture-auth" },
+      })
+
+      try {
+        const request = httpClient(server, ALICE)
+
+        await request("initialize")
+
+        const reply = await call(request, "tool_call", { name: "daemon_list_opened_sessions" })
+
+        expect(JSON.stringify(reply)).not.toContain(ALICE)
+        expect(JSON.stringify(reply)).not.toContain(BOB)
+        expect(toolValue(reply)).toMatchObject({ sessions: [{ cwd: "[REDACTED] and [REDACTED]" }] })
+      } finally {
+        await server.close()
+      }
+    } finally {
+      await daemon.close()
+    }
+  })
+
+  it.each(["full", "compact"] as const)(
+    "advertises and invokes only reads in %s read-only mode",
+    async (profile) => {
+      const server = await httpServer({
+        ...localOptions(),
+        authTokens: TOKENS,
+        profile,
+        readOnly: true,
+        guidanceRequired: false,
+      })
+
+      try {
+        const request = httpClient(server, ALICE)
+
+        await request("initialize")
+
+        const names = toolNames(result(await request("tools/list"))).tools.map((tool) => tool.name)
+
+        expect(names).toContain("session_list")
+        expect(names).not.toContain("session_create")
+        expect(names).not.toContain("daemon_initialize_session")
+        expect(names).not.toContain("daemon_load_session")
+        expect(record(toolValue(await call(request, "server_info"))).readOnly).toBe(true)
+
+        const args = { cwd: sandbox, autonomyLevel: "off" }
+
+        const direct = await call(request, "session_create", args)
+
+        expect(direct.error?.data).toMatchObject({ code: "unknown_operation" })
+
+        if (profile === "compact") {
+          const search = record(toolValue(await call(request, "tools_search", { limit: 30 })))
+
+          const described = record(
+            toolValue(
+              await call(request, "tools_describe", {
+                names: ["session_create", "daemon_load_session", "session_list"],
+              }),
+            ),
+          )
+
+          const batch = record(
+            toolValue(
+              await call(request, "batch", {
+                steps: [{ name: "session_create", arguments: args }, { name: "session_list" }],
+                stopOnError: false,
+              }),
+            ),
+          )
+
+          const found = records(search.tools)
+
+          expect(found.length).toBeGreaterThan(0)
+          expect(found.every((entry) => entry.readOnly === true)).toBe(true)
+          expect(described.unknown).toEqual(["session_create", "daemon_load_session"])
+          expect(
+            toolFailure(
+              await call(request, "tool_call", { name: "session_create", arguments: args }),
+            ).code,
+          ).toBe("unknown_operation")
+          expect(batch).toMatchObject({ completed: 1, failed: 1 })
+        }
+      } finally {
+        await server.close()
+      }
+    },
+  )
+
+  it("rejects a foreign Host and sends a JSON 413 for declared and streamed overflow", async () => {
+    const server = await httpServer({ authTokens: TOKENS, includeDaemon: false })
+
+    const postRaw = (headers: Readonly<Record<string, string>>, chunks: ReadonlyArray<Buffer>) =>
+      new Promise<{ readonly status: number | undefined; readonly body: string }>(
+        (resolve, reject) => {
+          const request = requestHttp(
+            server.url + server.path,
+            {
+              method: "POST",
+              headers: { authorization: "Bearer " + ALICE, ...headers },
+              signal: AbortSignal.timeout(4_000),
+            },
+            (response) => {
+              let body = ""
+
+              response.setEncoding("utf8")
+              response.on("data", (chunk: string) => {
+                body += chunk
+              })
+              response.on("end", () => resolve({ status: response.statusCode, body }))
+              response.on("error", reject)
+            },
+          )
+
+          request.on("error", reject)
+
+          for (const chunk of chunks) request.write(chunk)
+
+          request.end()
+        },
+      )
+
+    try {
+      expect(await postRaw({ host: "unapproved.invalid:" + String(server.port) }, [])).toEqual({
+        status: 403,
+        body: '{"error":"host_refused"}',
+      })
+
+      const overflow = Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)
+      const declared = await postRaw({ "content-length": String(overflow.length) }, [])
+      const streamed = await postRaw({ "transfer-encoding": "chunked" }, [overflow])
+
+      expect(declared).toEqual({ status: 413, body: '{"error":"body_too_large"}' })
+      expect(streamed).toEqual(declared)
+    } finally {
+      await server.close()
+    }
+  })
+
   it("rejects invalid evidence and isolates callers whose bearer hashes share a prefix", async () => {
     const verifier = createBearerVerifier(TOKENS)
 
@@ -1207,7 +1556,7 @@ describe("httpServer", () => {
             arguments: { sessionId, token: "fixture-daemon-token" },
           })
 
-          expect(toolFailure(load)).toMatchObject({ code: "authority_unverifiable" })
+          expect(toolFailure(load)).toMatchObject({ code: "unknown_operation" })
         }
 
         expect(daemon.requests).toEqual([])
@@ -1551,6 +1900,19 @@ describe("cli entry point", () => {
     execFileAsync(process.execPath, [...CLI_ARGS, ...args], { env, timeout: 4_000 })
 
   const cliVersion = async (): Promise<string> => (await cli(["--version"])).stdout.trim()
+
+  it.each([
+    ["DROID_MCP_READ_ONLY", "enabled"],
+    ["DROID_MCP_DROID_PATH", ""],
+    ["DROID_MCP_RUNTIME_DIR", ""],
+    ["FACTORY_BASE_URL", "https://example.com/path"],
+    ["FACTORY_CONTEXT_BASE_URL", "http://example.com"],
+  ])("exits 2 for invalid %s without throwing a startup stack", async (name, value) => {
+    await expect(cli(["serve", "--no-daemon"], { [name]: value })).rejects.toMatchObject({
+      code: 2,
+      stderr: expect.stringMatching(new RegExp("^droid-mcp: " + name + "[^\\n]*\\n$")),
+    })
+  })
 
   const cliDaemonHandler = (apiKey: string, version: string): ScriptedHandler => {
     let authenticated = false

@@ -294,6 +294,7 @@ export interface Definition<I, O> {
   readonly demand: (input: I) => Demand
   readonly evidence?: (who: Invocation, input: I) => Effect.Effect<Evidence, OperationFailure>
   readonly sensitiveValues?: () => Effect.Effect<ReadonlyArray<string>>
+  readonly sensitiveInputValues?: (input: I) => ReadonlyArray<string>
   readonly perform: (
     grant: Grant,
     input: I,
@@ -331,12 +332,14 @@ type ErasedExecution = (
 export interface BoundOperation {
   readonly [boundBrand]: true
   readonly facts: OperationFacts
+  readonly advertised: boolean
 }
 
 /** Hidden body carried behind the opaque public handle. */
 interface BoundBody {
   readonly [boundBrand]: true
   readonly facts: OperationFacts
+  readonly advertised: boolean
   readonly execute: ErasedExecution
 }
 
@@ -670,6 +673,7 @@ export const withReplacedDescription = (
   const rebound: BoundBody = {
     [boundBrand]: true,
     facts: { ...body.facts, description: newDescription },
+    advertised: body.advertised,
     execute: body.execute,
   }
 
@@ -1090,6 +1094,11 @@ export const makeCapabilitiesLayer = (
       ): BoundOperation => {
         const confirmation = definition.confirmation
 
+        const refusal = authority.admission({
+          effect: definition.facts.effect,
+          operation: definition.facts.id,
+        })
+
         const confirm =
           confirmation === undefined
             ? undefined
@@ -1131,6 +1140,8 @@ export const makeCapabilitiesLayer = (
 
         const execute: ErasedExecution = (who, input) =>
           Effect.gen(function* () {
+            if (refusal !== undefined) return yield* translateDecision(refusal)
+
             const performedSensitiveValues = new Set<string>()
 
             const protectValues: ProtectValues = (values) =>
@@ -1189,6 +1200,10 @@ export const makeCapabilitiesLayer = (
             }
 
             const decoded = yield* scrubbed(definition.decode(args))
+
+            if (definition.sensitiveInputValues !== undefined) {
+              yield* protectValues(definition.sensitiveInputValues(decoded))
+            }
 
             if (definition.facts.prerequisite !== undefined) {
               yield* gates.checkGuidance(who, definition.facts.prerequisite)
@@ -1289,6 +1304,7 @@ export const makeCapabilitiesLayer = (
         const body: BoundBody = {
           [boundBrand]: true,
           facts,
+          advertised: refusal === undefined,
           execute,
         }
 
@@ -1388,13 +1404,17 @@ export const makeCapabilitiesLayer = (
         })
 
       const available: CapabilitiesApi["available"] = (catalog, _who) =>
-        Effect.succeed(readCatalog(catalog).entries.map(descriptionOf))
+        Effect.succeed(
+          readCatalog(catalog)
+            .entries.filter((entry) => entry.advertised)
+            .map(descriptionOf),
+        )
 
       const describe: CapabilitiesApi["describe"] = (catalog, _who, id) =>
         Effect.suspend(() => {
           const body = readCatalog(catalog).byKey.get(id)
 
-          if (body === undefined) return Effect.fail(notVisible(id))
+          if (body === undefined || !body.advertised) return Effect.fail(notVisible(id))
 
           return Effect.succeed(descriptionOf(body))
         })

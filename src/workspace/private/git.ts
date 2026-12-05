@@ -48,6 +48,7 @@ export interface IsolatedResult {
   /** Canonicalized absolute path of the created checkout directory. */
   readonly path: string
   readonly branch: string
+  readonly createdBranchCommit?: string
 }
 
 const stderrOf = (cause: Error): string => {
@@ -80,38 +81,55 @@ const git = (
     catch: gitFailure,
   })
 
-/**
- * Strict ref-name validation: rejects anything a reference parser would
- * treat as an option, a path escape or a malformed ref before it reaches a
- * command line.
- */
-const refName = (value: string): string | undefined => {
-  if (value.length === 0 || value.length > 128) return undefined
+const requireBranch = (
+  repo: string,
+  label: string,
+  name: string,
+): Effect.Effect<string, GitError> =>
+  Effect.gen(function* () {
+    if (
+      name.length === 0 ||
+      name.length > 128 ||
+      name.startsWith("-") ||
+      name.startsWith("refs/")
+    ) {
+      return yield* Effect.fail(new GitError(label + " must name a branch"))
+    }
 
-  if (value.startsWith("-") || value.startsWith("/") || value.endsWith("/")) return undefined
+    yield* git(repo, ["check-ref-format", "refs/heads/" + name]).pipe(
+      Effect.mapError(() => new GitError(label + " must name a branch")),
+    )
 
-  if (value.includes("..") || value.includes("//") || value.endsWith(".lock")) return undefined
+    yield* git(repo, ["check-ref-format", "--branch", name]).pipe(
+      Effect.mapError(() => new GitError(label + " must name a branch")),
+    )
 
-  if (/[\s~^:?*[\\]/.test(value)) return undefined
+    return name
+  })
 
-  return value
-}
-
-const requireRef = (label: string, value: string): Effect.Effect<string, GitError> => {
-  const name = refName(value)
-
-  return name === undefined
-    ? Effect.fail(new GitError(label + " is not a safe ref name: " + value))
-    : Effect.succeed(name)
-}
-
-const verifyRef = (repo: string, ref: string): Effect.Effect<void, GitError> =>
-  git(repo, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"]).pipe(
-    Effect.asVoid,
+const exactRef = (repo: string, ref: string): Effect.Effect<string, GitError> =>
+  git(repo, ["show-ref", "--verify", "--hash", ref]).pipe(
+    Effect.map(({ stdout }) => stdout.trim()),
     Effect.mapError(() => new GitError("ref does not resolve: " + ref)),
   )
 
 const newToken = (): string => randomBytes(5).toString("hex")
+
+export const gitLocations = (cwd: string) =>
+  Effect.gen(function* () {
+    const root = yield* git(cwd, ["rev-parse", "--show-toplevel"])
+    const directory = yield* git(cwd, ["rev-parse", "--absolute-git-dir"])
+    const common = yield* git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+
+    return {
+      root: root.stdout.replace(/\n$/, ""),
+      directory: directory.stdout.replace(/\n$/, ""),
+      common: common.stdout.replace(/\n$/, ""),
+    }
+  })
+
+const deleteOwnedBranch = (repo: string, branch: string, commit: string) =>
+  git(repo, ["update-ref", "--no-deref", "-d", "refs/heads/" + branch, commit]).pipe(Effect.asVoid)
 
 /**
  * Creates one isolated checkout. The caller has already canonicalized and
@@ -129,29 +147,29 @@ export const createIsolatedCheckout = (
       return yield* Effect.fail(new GitError("worktreeDir must be an absolute path"))
     }
 
-    yield* git(spec.repoPath, ["rev-parse", "--git-dir"]).pipe(
-      Effect.mapError(() => new GitError("not a git repository: " + spec.repoPath)),
-    )
-
     const token = newToken()
 
     const branch =
       spec.newBranch !== undefined
-        ? yield* requireRef("newBranch", spec.newBranch)
+        ? yield* requireBranch(spec.repoPath, "newBranch", spec.newBranch)
         : spec.branchMode === "existing"
           ? yield* Effect.fail(new GitError("existing branch mode requires newBranch"))
           : "ws/" + token
 
-    const start =
+    const base =
       spec.baseBranch === undefined
-        ? "HEAD"
-        : spec.baseBranchFromOrigin === true
-          ? "origin/" + (yield* requireRef("baseBranch", spec.baseBranch))
-          : yield* requireRef("baseBranch", spec.baseBranch)
+        ? undefined
+        : yield* requireBranch(spec.repoPath, "baseBranch", spec.baseBranch)
 
-    if (spec.branchMode === "copy") yield* verifyRef(spec.repoPath, start)
+    const start =
+      base === undefined
+        ? (yield* git(spec.repoPath, ["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim()
+        : yield* exactRef(
+            spec.repoPath,
+            (spec.baseBranchFromOrigin === true ? "refs/remotes/origin/" : "refs/heads/") + base,
+          )
 
-    if (spec.branchMode === "existing") yield* verifyRef(spec.repoPath, branch)
+    if (spec.branchMode === "existing") yield* exactRef(spec.repoPath, "refs/heads/" + branch)
 
     yield* Effect.try({
       try: () => {
@@ -163,26 +181,53 @@ export const createIsolatedCheckout = (
 
     const path = join(spec.worktreeParent, token)
 
-    const args =
-      spec.branchMode === "existing"
-        ? ["worktree", "add", path, branch]
-        : ["worktree", "add", "-b", branch, path, start]
+    const createdBranchCommit = spec.branchMode === "copy" ? start : undefined
 
-    yield* git(spec.repoPath, args)
+    if (createdBranchCommit !== undefined) {
+      yield* git(spec.repoPath, [
+        "update-ref",
+        "--no-deref",
+        "refs/heads/" + branch,
+        createdBranchCommit,
+        "",
+      ])
+    }
 
-    return { path, branch }
+    yield* git(spec.repoPath, ["worktree", "add", "--no-guess-remote", path, branch]).pipe(
+      Effect.catch((failure) =>
+        Effect.gen(function* () {
+          const list = yield* git(spec.repoPath, ["worktree", "list", "--porcelain", "-z"])
+
+          if (list.stdout.split("\0").includes("worktree " + path)) {
+            yield* git(spec.repoPath, ["worktree", "remove", "--force", path])
+          }
+
+          if (createdBranchCommit !== undefined) {
+            yield* deleteOwnedBranch(spec.repoPath, branch, createdBranchCommit)
+          }
+
+          return yield* Effect.fail(failure)
+        }),
+      ),
+    )
+
+    return createdBranchCommit === undefined
+      ? { path, branch }
+      : { path, branch, createdBranchCommit }
   })
 
 /**
- * Removes exactly the checkout directory created by `createIsolatedCheckout`.
- * The effect never fails: checkout removal is a best-effort final step, and
- * a directory that is already gone is indistinguishable from a success.
+ * Removes the owned checkout and, on rollback only, its newly created branch.
  */
 export const removeIsolatedCheckout = (spec: {
   readonly repoPath: string
   readonly path: string
-}): Effect.Effect<void> =>
-  git(spec.repoPath, ["worktree", "remove", "--force", spec.path]).pipe(
-    Effect.ignore,
-    Effect.asVoid,
-  )
+  readonly rollbackBranch?: { readonly name: string; readonly commit: string } | undefined
+}): Effect.Effect<void, GitError> =>
+  Effect.gen(function* () {
+    yield* git(spec.repoPath, ["worktree", "remove", "--force", spec.path])
+
+    if (spec.rollbackBranch !== undefined) {
+      yield* deleteOwnedBranch(spec.repoPath, spec.rollbackBranch.name, spec.rollbackBranch.commit)
+    }
+  })

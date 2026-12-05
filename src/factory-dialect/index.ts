@@ -23,6 +23,39 @@ import type { GeneratedCodec } from "./private/generated-codecs.ts"
 export const JSONRPC_VERSION = "2.0"
 export const LEGACY_FACTORY_API_VERSION = "1.0.0"
 
+/** Parses a bare network endpoint before URL normalization can discard syntax. */
+export const parseBareEndpoint = (raw: string) => {
+  const match = /^([a-z]+):\/\/(\[[0-9a-f:.]+\]|[^\s/:?#@\\]+)(?::(\d+))?\/?$/i.exec(raw)
+
+  if (match === null || match[0] !== raw) return undefined
+
+  try {
+    const url = new URL(raw)
+    const port = match[3] === undefined ? undefined : Number(match[3])
+
+    return { url, port, literalHost: match[2].toLowerCase() }
+  } catch {
+    return undefined
+  }
+}
+
+export const parseFactoryOrigin = (raw: string): string | undefined => {
+  const parsed = parseBareEndpoint(raw)
+
+  if (parsed === undefined) return undefined
+
+  if (parsed.url.protocol === "https:") return parsed.url.origin
+
+  if (
+    parsed.url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(parsed.literalHost)
+  ) {
+    return parsed.url.origin
+  }
+
+  return undefined
+}
+
 /** The protocol version the pinned SDK declares; adopted until a peer reports its own. */
 export const SDK_PROTOCOL_VERSION = "1.269.0"
 

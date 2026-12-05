@@ -9,6 +9,7 @@ import type { View } from "../../presentation/index.ts"
 export const bindServerInfo = (
   capabilities: Capabilities["Service"],
   maxAutonomy: AutonomyLevel,
+  readOnly: boolean,
   readView: () => View,
 ): BoundOperation =>
   capabilities.bind({
@@ -42,6 +43,7 @@ export const bindServerInfo = (
           familyCounts,
           providerKinds,
           maxAutonomy,
+          readOnly,
         }
       }),
     classify: (_input, value) => ({ payload: ReleasePayload.JsonValue({ value }) }),

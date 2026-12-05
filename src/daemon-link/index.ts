@@ -139,6 +139,7 @@ export class ProbeUnavailable extends Schema.TaggedError<ProbeUnavailable>()("Pr
 // ---------------------------------------------------------------------------
 
 export interface DaemonLinkOptions {
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>
   /** Existing daemon endpoint. When nothing listens there and `spawn` is set, a daemon is spawned on first use. */
   readonly endpoint?: {
     readonly socketPath?: string
@@ -368,6 +369,7 @@ export const daemonLinkLayer = (
           spawnManaged({
             command: options.spawn.command,
             args: options.spawn.args,
+            env: options.baseEnv ?? {},
             endpoint,
             startTimeoutMs,
             socketPollMs,

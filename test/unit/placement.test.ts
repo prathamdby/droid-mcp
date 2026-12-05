@@ -354,7 +354,7 @@ describe("local open", () => {
       expect(failure).toBeInstanceOf(OpenFailed)
 
       if (failure instanceof OpenFailed) {
-        expect(failure.reason).toBe("workspace_unavailable")
+        expect(failure.reason).toBe("workspace_denied")
       }
     } finally {
       rmSync(outside, { recursive: true, force: true })

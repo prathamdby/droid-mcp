@@ -8,8 +8,8 @@
  * unusable configured root silently admits nothing rather than every path.
  */
 
-import { realpathSync } from "node:fs"
-import { basename, dirname, join, resolve, sep } from "node:path"
+import { lstatSync, realpathSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 
 import * as Option from "effect/Option"
 
@@ -31,7 +31,7 @@ export const canonicalizeRoots = (roots: ReadonlyArray<string>): ReadonlyArray<s
 /** Canonicalizes a candidate path, or `Option.none()` when it does not resolve. */
 export const canonicalizePath = (path: string): Option.Option<string> => {
   try {
-    return Option.some(realpathSync(resolve(path)))
+    return Option.some(realpathSync.native(path))
   } catch {
     return Option.none()
   }
@@ -45,13 +45,12 @@ export const canonicalizePath = (path: string): Option.Option<string> => {
  * `Option.none()` when no ancestor exists.
  */
 export const canonicalizeAncestor = (path: string): Option.Option<string> => {
-  const absolute = resolve(path)
-  let probe = absolute
+  let probe = isAbsolute(path) ? path : resolve(path)
   const suffix: Array<string> = []
 
   for (;;) {
     try {
-      const canonical = realpathSync(probe)
+      const canonical = realpathSync.native(probe)
 
       let joined = canonical
 
@@ -61,6 +60,18 @@ export const canonicalizeAncestor = (path: string): Option.Option<string> => {
 
       return Option.some(joined)
     } catch {
+      try {
+        lstatSync(probe)
+
+        return Option.none()
+      } catch (failure) {
+        if (!(failure instanceof Error) || !("code" in failure) || failure.code !== "ENOENT") {
+          return Option.none()
+        }
+      }
+
+      if (basename(probe) === ".." || basename(probe) === ".") return Option.none()
+
       const parent = dirname(probe)
 
       if (parent === probe) return Option.none()
@@ -79,7 +90,7 @@ export const insideRoots = (canonical: string, roots: ReadonlyArray<string>): bo
   for (const root of roots) {
     if (canonical === root) return true
 
-    if (canonical.startsWith(root + sep)) return true
+    if (canonical.startsWith(root.endsWith(sep) ? root : root + sep)) return true
   }
 
   return false

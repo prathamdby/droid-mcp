@@ -9,11 +9,14 @@
  * profile choice, a transport choice, nor any other flag ever flips either
  * one; they are independent operator startup choices.
  */
+import { isAbsolute } from "node:path"
+
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
 import type { AutonomyLevel } from "../../authority/index.ts"
 import { validateContextHeaders, type ContextHeaderProblem } from "../../context-headers/index.ts"
+import { parseBareEndpoint, parseFactoryOrigin } from "../../factory-dialect/index.ts"
 import type { DaemonAuthOptions, ProductProfile } from "./types.ts"
 
 export class CliParseError extends Schema.TaggedError<CliParseError>()("CliParseError", {
@@ -39,6 +42,7 @@ export interface CliConfig {
   readonly port: number
   readonly authTokens: ReadonlyArray<string>
   readonly sharedSessions: boolean
+  readonly readOnly: boolean
   readonly allowUnverifiedDaemonAuthority: boolean
   readonly maxAutonomy: AutonomyLevel
   readonly daemonUrl: string | undefined
@@ -98,6 +102,16 @@ const splitTokens = (raw: string | undefined): ReadonlyArray<string> => {
 
 const nonEmpty = (raw: string | undefined): string | undefined =>
   raw === undefined || raw.trim().length === 0 ? undefined : raw
+
+const parseReadOnly = (raw: string | undefined): boolean => {
+  const value = nonEmpty(raw)?.toLowerCase()
+
+  if (value === undefined || value === "false" || value === "0") return false
+
+  if (value === "true" || value === "1") return true
+
+  throw error("DROID_MCP_READ_ONLY must be true, false, 1, or 0")
+}
 
 const HeaderRecord = Schema.Record(Schema.String, Schema.String)
 
@@ -161,20 +175,20 @@ const parseDaemonEndpoint = (
   if (raw.startsWith("unix:")) {
     const socketPath = raw.slice("unix:".length)
 
-    if (socketPath.length === 0) {
-      throw error("--daemon-url unix: needs a socket path")
+    if (!isAbsolute(socketPath) || socketPath.includes("\0")) {
+      throw error("--daemon-url unix: needs an absolute socket path")
     }
 
     return { socketPath }
   }
 
-  let url: URL
+  const parsed = parseBareEndpoint(raw)
 
-  try {
-    url = new URL(raw)
-  } catch {
+  if (parsed === undefined) {
     throw error("--daemon-url must be " + DAEMON_ENDPOINT_FORMS)
   }
+
+  const { url, port } = parsed
 
   if (SECURE_DAEMON_URL_SCHEMES.includes(url.protocol)) {
     throw error(
@@ -186,9 +200,9 @@ const parseDaemonEndpoint = (
     throw error("--daemon-url must be " + DAEMON_ENDPOINT_FORMS)
   }
 
-  return url.port === ""
-    ? { host: url.hostname, port: DEFAULT_DAEMON_PORT }
-    : { host: url.hostname, port: parsePort(url.port) }
+  const host = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname
+
+  return { host, port: port ?? DEFAULT_DAEMON_PORT }
 }
 
 /** Socket the owned daemon listens on when no `--daemon-url` names a daemon. */
@@ -196,7 +210,21 @@ const defaultDaemonSocket = (env: CliEnv): string => {
   const runtimeDir =
     env["DROID_MCP_RUNTIME_DIR"] ?? (env["XDG_RUNTIME_DIR"] ?? "/tmp") + "/droid-mcp"
 
+  if (!isAbsolute(runtimeDir) || runtimeDir.includes("\0")) {
+    throw error("DROID_MCP_RUNTIME_DIR must be an absolute directory")
+  }
+
   return runtimeDir + "/daemon.sock"
+}
+
+const parseOrigin = (setting: string, raw: string | undefined): string | undefined => {
+  if (raw === undefined) return undefined
+
+  const origin = parseFactoryOrigin(raw)
+
+  if (origin === undefined) throw error(setting + " must be a bare HTTPS or loopback HTTP origin")
+
+  return origin
 }
 
 /** The owned-daemon command line, mirroring the documented spawn default. */
@@ -230,6 +258,7 @@ const BOOLEAN_FLAGS: ReadonlyArray<string> = [
   "--shared-sessions",
   "--allow-unverified-daemon-authority",
   "--no-daemon",
+  "--read-only",
   "--no-guidance",
 ]
 
@@ -292,6 +321,8 @@ export const parseCliArgs = (argv: ReadonlyArray<string>, env: CliEnv): CliConfi
       if (inline === undefined) index += 1
 
       if (name === "--auth-token") {
+        if (/\s/.test(value)) throw error("--auth-token must not contain whitespace")
+
         authTokens.push(value)
         continue
       }
@@ -349,6 +380,15 @@ export const parseCliArgs = (argv: ReadonlyArray<string>, env: CliEnv): CliConfi
   const daemonUrl = nonEmpty(values.get("--daemon-url") ?? env["DROID_MCP_DAEMON_URL"])
   const factoryApiKey = nonEmpty(values.get("--factory-api-key") ?? env["FACTORY_API_KEY"])
   const daemonSocket = defaultDaemonSocket(env)
+  const readOnly = parseReadOnly(env["DROID_MCP_READ_ONLY"])
+
+  if (droidPath.trim().length === 0 || droidPath.includes("\0")) {
+    throw error("DROID_MCP_DROID_PATH must name an executable")
+  }
+
+  if (tokens.some((token) => /\s/.test(token))) {
+    throw error("DROID_MCP_KEYS must contain bearer keys without whitespace")
+  }
 
   // SAFETY: both enumerations are checked against their literal member
   // lists immediately above, so the narrowed value is exactly the union.
@@ -360,6 +400,7 @@ export const parseCliArgs = (argv: ReadonlyArray<string>, env: CliEnv): CliConfi
     port: portRaw === undefined ? 0 : parsePort(portRaw),
     authTokens: tokens,
     sharedSessions: booleans.has("--shared-sessions"),
+    readOnly: readOnly || booleans.has("--read-only"),
     allowUnverifiedDaemonAuthority: booleans.has("--allow-unverified-daemon-authority"),
     maxAutonomy: maxAutonomyRaw as AutonomyLevel,
     daemonUrl,
@@ -377,8 +418,14 @@ export const parseCliArgs = (argv: ReadonlyArray<string>, env: CliEnv): CliConfi
         ? { command: droidPath, args: daemonSpawnArgs(daemonSocket, process.pid) }
         : undefined,
     factoryApiKey,
-    factoryBaseUrl: nonEmpty(values.get("--factory-base-url") ?? env["FACTORY_BASE_URL"]),
-    contextBaseUrl: nonEmpty(values.get("--context-base-url") ?? env["FACTORY_CONTEXT_BASE_URL"]),
+    factoryBaseUrl: parseOrigin(
+      "FACTORY_BASE_URL",
+      values.get("--factory-base-url") ?? env["FACTORY_BASE_URL"],
+    ),
+    contextBaseUrl: parseOrigin(
+      "FACTORY_CONTEXT_BASE_URL",
+      values.get("--context-base-url") ?? env["FACTORY_CONTEXT_BASE_URL"],
+    ),
     contextHeaders: parseContextHeaders(env["FACTORY_CONTEXT_HEADERS"]),
     includeDaemon: !booleans.has("--no-daemon"),
     guidanceRequired: !booleans.has("--no-guidance"),
@@ -406,6 +453,7 @@ Flags:
                                         http://host:port, or ws://host:port.
                                         Default: spawn one on the runtime socket
   --no-daemon                           Omit the daemon provider entirely
+  --read-only                           Expose only read operations (DROID_MCP_READ_ONLY)
   --no-guidance                         Disable the guidance receipt gate
   --factory-api-key <key>               Factory API key (FACTORY_API_KEY)
   --factory-base-url <url>              Factory API origin (FACTORY_BASE_URL)
@@ -482,6 +530,7 @@ export const runCli = async (
 
   const baseOptions = {
     maxAutonomy: config.maxAutonomy,
+    readOnly: config.readOnly,
     sharedSessions: config.sharedSessions,
     allowUnverifiedDaemonAuthority: config.allowUnverifiedDaemonAuthority,
     guidanceRequired: config.guidanceRequired,
