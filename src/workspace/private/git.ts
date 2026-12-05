@@ -15,7 +15,10 @@ import { mkdirSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
 
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 
 const execFileAsync = promisify(execFile)
@@ -196,17 +199,30 @@ export const createIsolatedCheckout = (
     yield* git(spec.repoPath, ["worktree", "add", "--no-guess-remote", path, branch]).pipe(
       Effect.catch((failure) =>
         Effect.gen(function* () {
-          const list = yield* git(spec.repoPath, ["worktree", "list", "--porcelain", "-z"])
+          const cleanup = yield* Effect.exit(
+            removeIsolatedCheckout({
+              repoPath: spec.repoPath,
+              path,
+              absentIsOk: true,
+              rollbackBranch:
+                createdBranchCommit === undefined
+                  ? undefined
+                  : { name: branch, commit: createdBranchCommit },
+            }),
+          )
 
-          if (list.stdout.split("\0").includes("worktree " + path)) {
-            yield* git(spec.repoPath, ["worktree", "remove", "--force", path])
-          }
-
-          if (createdBranchCommit !== undefined) {
-            yield* deleteOwnedBranch(spec.repoPath, branch, createdBranchCommit)
-          }
-
-          return yield* Effect.fail(failure)
+          return yield* Effect.fail(
+            Exit.isSuccess(cleanup)
+              ? failure
+              : new GitError(
+                  failure.message +
+                    "; cleanup incomplete: " +
+                    Option.match(Cause.findErrorOption(cleanup.cause), {
+                      onNone: () => "workspace cleanup interrupted",
+                      onSome: (error) => error.message,
+                    }),
+                ),
+          )
         }),
       ),
     )
@@ -222,12 +238,43 @@ export const createIsolatedCheckout = (
 export const removeIsolatedCheckout = (spec: {
   readonly repoPath: string
   readonly path: string
+  readonly absentIsOk?: boolean
   readonly rollbackBranch?: { readonly name: string; readonly commit: string } | undefined
 }): Effect.Effect<void, GitError> =>
   Effect.gen(function* () {
-    yield* git(spec.repoPath, ["worktree", "remove", "--force", spec.path])
+    const remove = Effect.gen(function* () {
+      if (spec.absentIsOk === true) {
+        const list = yield* git(spec.repoPath, ["worktree", "list", "--porcelain", "-z"])
 
-    if (spec.rollbackBranch !== undefined) {
-      yield* deleteOwnedBranch(spec.repoPath, spec.rollbackBranch.name, spec.rollbackBranch.commit)
+        if (!list.stdout.split("\0").includes("worktree " + spec.path)) return
+      }
+
+      yield* git(spec.repoPath, ["worktree", "remove", "--force", spec.path])
+    })
+
+    const worktree = yield* Effect.exit(remove)
+
+    const branch =
+      spec.rollbackBranch === undefined
+        ? Exit.void
+        : yield* Effect.exit(
+            deleteOwnedBranch(spec.repoPath, spec.rollbackBranch.name, spec.rollbackBranch.commit),
+          )
+
+    const issues: Array<string> = []
+
+    if (Exit.isFailure(worktree)) issues.push("worktree " + JSON.stringify(spec.path))
+
+    if (Exit.isFailure(branch) && spec.rollbackBranch !== undefined) {
+      issues.push("branch " + JSON.stringify(spec.rollbackBranch.name))
+    }
+
+    if (issues.length > 0) {
+      return yield* Effect.fail(
+        new GitError(
+          "git could not remove the owned worktree or roll back its branch; check " +
+            issues.join(" and "),
+        ),
+      )
     }
   })

@@ -182,7 +182,7 @@ export const assemblePipeline = async (
         daemonLinkLayer({
           endpoint: options.daemonEndpoint,
           auth: options.daemonAuth,
-          spawn: options.daemonSpawn,
+          spawn: readOnly ? undefined : options.daemonSpawn,
           baseEnv,
         }),
         providerDeps,

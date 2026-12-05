@@ -7,17 +7,16 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
-import { argumentJsonSchema, decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
+  emptyArgumentsContract,
   checkedDecode,
   destructiveAnnotations,
   hostedOperation,
   hostedTransport,
   jsonOutcome,
   readOnlyAnnotations,
-  schemaOf,
   writeAnnotations,
 } from "./kit.ts"
 import type { BindOperation, HostedOutcome, OperationContext } from "./kit.ts"
@@ -31,16 +30,15 @@ const ciTarget: TargetRef = { kind: "hosted", id: "ci-automations" }
 export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  const scanCiRepositories: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const scanCiRepositories: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_scan_ci_repositories",
     description:
       "Scan the connected repositories and report their Factory CI workflow configuration. " +
       "Takes no arguments and sends no query parameters.",
-    inputSchema: schemaOf({}),
     annotations: writeAnnotations,
     effect: "write",
     replay: "no_retry",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_scan_ci_repositories", {
@@ -50,14 +48,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRepositories: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRepositories: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_repositories",
     description: "List the repositories eligible for Factory CI automation. Takes no arguments.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_repositories", {
@@ -67,15 +64,14 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRepositoryOwners: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRepositoryOwners: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_repository_owners",
     description:
       "List the repository owners available when configuring Factory CI automation. Takes no arguments.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_repository_owners", {
@@ -85,14 +81,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiJobs: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const listCiJobs: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_jobs",
     description: "List the organization's CI automation jobs. Takes no arguments.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_jobs", {
@@ -102,14 +97,13 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
       }),
   })
 
-  const listCiRuns: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const listCiRuns: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_ci_runs",
     description: "List GitHub Actions runs of the CI automation workflows. Takes no arguments.",
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => ciTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_ci_runs", {
@@ -130,7 +124,6 @@ export const ciBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> =
         "Create, update, or delete a repository's CI workflow by opening a pull request " +
         "upstream. Destructive; confirm before calling. The optional `body` object is sent as " +
         "JSON; its upstream fields are unverified. No query parameters are accepted.",
-      inputSchema: argumentJsonSchema(editWorkflowInput),
       annotations: destructiveAnnotations,
       effect: "write",
       replay: "no_retry",

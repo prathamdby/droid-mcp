@@ -129,6 +129,7 @@ interface WorkspaceState {
 }
 
 export interface WorkspacesApi {
+  readonly admitRepository: (path: string) => Effect.Effect<string, RootDenied | CheckoutFailed>
   readonly admit: (
     path: string,
     options?: { readonly allowMissing?: boolean; readonly canonical?: boolean },
@@ -148,7 +149,7 @@ export interface WorkspacesApi {
     lifetime: Lifetime,
   ) => Effect.Effect<void, WorkspaceClosed>
   /** Ends the lease, joining the same single cleanup execution as scope close or drain. */
-  readonly release: (lease: WorkspaceLease) => Effect.Effect<void>
+  readonly release: (lease: WorkspaceLease) => Effect.Effect<void, DrainFailed>
 }
 
 export class Workspaces extends Context.Service<Workspaces, WorkspacesApi>()(
@@ -261,14 +262,9 @@ export const workspacesLayer = (
        * exist yet — must resolve through its nearest existing ancestor into
        * the roots as well. Both are decided before any checkout is created.
        */
-      const admitIsolated = (
-        intent: Extract<WorkspaceIntent, { readonly kind: "ephemeral" | "persistent" }>,
-      ): Effect.Effect<
-        { readonly repoPath: string; readonly parent: string },
-        RootDenied | CheckoutFailed
-      > =>
+      const admitRepository: WorkspacesApi["admitRepository"] = (path) =>
         Effect.gen(function* () {
-          const cwd = yield* admit(intent.repoPath, { canonical: true })
+          const cwd = yield* admit(path, { canonical: true })
 
           const git = yield* gitLocations(cwd).pipe(
             Effect.mapError(
@@ -285,6 +281,16 @@ export const workspacesLayer = (
 
           yield* admit(git.directory, { canonical: true })
           yield* admit(git.common, { canonical: true })
+
+          return repoPath
+        })
+
+      const admitIsolated = (
+        intent: Extract<WorkspaceIntent, { readonly kind: "ephemeral" | "persistent" }>,
+      ) =>
+        Effect.gen(function* () {
+          const cwd = intent.repoPath
+          const repoPath = yield* admitRepository(cwd)
 
           const parentInput = intent.worktreeDir ?? join(cwd, ".workspace-checkouts")
           const parent = yield* admit(parentInput, { allowMissing: true, canonical: true })
@@ -387,11 +393,10 @@ export const workspacesLayer = (
                             : undefined,
                       }).pipe(
                         Effect.mapError(
-                          () =>
+                          (failure) =>
                             new DrainFailed({
                               name: outcome.path,
-                              message:
-                                "git could not remove the owned worktree or roll back its branch",
+                              message: failure.message,
                               reason: "worktree_cleanup_failed",
                             }),
                         ),
@@ -506,12 +511,7 @@ export const workspacesLayer = (
 
           if (inner === undefined) return Effect.void
 
-          return Effect.andThen(
-            Effect.ignore(custody.release(inner)),
-            Effect.sync(() => {
-              entries.delete(lease)
-            }),
-          )
+          return custody.release(inner)
         })
 
       function mintWorkspace(id: string): WorkspaceLease {
@@ -520,7 +520,7 @@ export const workspacesLayer = (
         return { id } as WorkspaceLease
       }
 
-      return { admit, acquire, changeLocation, describe, adopt, release }
+      return { admit, admitRepository, acquire, changeLocation, describe, adopt, release }
     }),
   )
 }

@@ -50,6 +50,7 @@ import {
   SESSION_OWNED_METHODS,
   TRANSPORT_METHODS,
   UNVERIFIABLE_WORKSPACE_METHODS,
+  requiresHostWorkspace,
 } from "./private/entries.ts"
 
 // ---------------------------------------------------------------------------
@@ -249,13 +250,19 @@ export const daemonOperationsLayer: Layer.Layer<
 
         const defaults = Option.getOrUndefined(defaultsOption)
 
+        const admittedBindings = link.sharesHostFilesystem
+          ? bindings
+          : bindings.filter(
+              (binding) => !requiresHostWorkspace(binding.method, binding.paramsSchema),
+            )
+
         return bindEntries(
           capabilities,
           workspaces,
           link,
           installation,
           authority.ceiling(),
-          bindings,
+          admittedBindings,
           defaults,
         )
       })

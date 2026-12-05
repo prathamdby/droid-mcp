@@ -537,6 +537,47 @@ describe("parseCliArgs", () => {
 })
 
 describe("embedded", () => {
+  it("omits host filesystem operations for a nonlocal TCP daemon", async () => {
+    const runtime = await embedded({
+      principal: "operator",
+      daemonEndpoint: { host: "daemon.example.invalid", port: 7338 },
+    })
+
+    try {
+      expect(runtime.operations()).toContain("daemon_list_models")
+      expect(runtime.operations()).not.toContain("daemon_list_files")
+      expect(runtime.operations()).not.toContain("daemon_checkout_git_branch")
+      expect(runtime.operations()).not.toContain("daemon_execute_rewind")
+      expect(runtime.operations()).not.toContain("daemon_write_terminal_data")
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("does not spawn an absent daemon for read-only calls", async () => {
+    const marker = join(sandbox, "spawned")
+
+    const runtime = await embedded({
+      principal: "operator",
+      readOnly: true,
+      guidanceRequired: false,
+      daemonEndpoint: { socketPath: join(sandbox, "absent.sock") },
+      daemonSpawn: {
+        command: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync(process.argv[1], '')", marker],
+      },
+    })
+
+    try {
+      expect(await runtime.invoke("daemon_list_models", {})).toMatchObject({
+        ok: false,
+        code: "target_unavailable",
+      })
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      await runtime.close()
+    }
+  })
   it("rejects relative and aliased cwd on session_create and session_run", async () => {
     const alias = join(sandbox, "alias")
 
@@ -656,6 +697,40 @@ describe("embedded", () => {
         message: expect.stringContaining("git could not remove the owned worktree"),
       })
       expect(existsSync(path)).toBe(true)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it("keeps init failure and reports a locked provisional worktree after branch rollback", async () => {
+    const git = initRepo()
+
+    const runtime = await embedded({
+      ...localOptions(),
+      principal: "operator",
+      includeDaemon: false,
+      guidanceRequired: false,
+      droidArgs: [
+        "-e",
+        "require('node:child_process').execFileSync('git', ['worktree','lock',process.cwd()]); process.exit(1)",
+      ],
+    })
+
+    try {
+      const failure = await runtime.invoke("session_create", {
+        cwd: sandbox,
+        autonomyLevel: "off",
+        worktree: true,
+        worktreeLifecycle: "persistent",
+        worktreeNewBranch: "failed-init",
+      })
+
+      expect(failure).toMatchObject({
+        ok: false,
+        message: expect.stringMatching(/initializ.*cleanup incomplete.*worktree/i),
+      })
+      expect(git("branch", "--list", "failed-init")).toBe("")
+      expect(git("worktree", "list", "--porcelain")).toContain(".workspace-checkouts")
     } finally {
       await runtime.close()
     }

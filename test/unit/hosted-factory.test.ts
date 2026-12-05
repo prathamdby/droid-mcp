@@ -514,6 +514,36 @@ describe("operation binding coverage", () => {
     })
   })
 
+  it("advertises and previews the required remote session computer from the strict codec", async () => {
+    const services = makeServices()
+    const catalog = expectSuccess(await runEffect(bindCatalog(services, installation(api))))
+    const who = makeInvocation(services.callers, "preview-schema")
+
+    const info = await Effect.runPromise(
+      services.capabilities.describe(catalog, who, "rest_create_remote_session"),
+    )
+
+    const bad = await runEffect(
+      invokeJson(services, catalog, who, "rest_create_remote_session", { body: {} }),
+    )
+
+    const preview = await runEffect(
+      invokeJson(services, catalog, who, "rest_create_remote_session", {
+        body: { computerId: "compute-42" },
+      }),
+    )
+
+    expect(info.inputSchema).toMatchObject({
+      required: ["body"],
+      properties: { body: { required: ["computerId"], additionalProperties: false } },
+    })
+    expect(expectFailure(bad)._tag).toBe("InvalidInput")
+    expect(jsonOf(expectSuccess(preview))).toMatchObject({
+      preview: true,
+      target: { fields: { "body.computerId": "compute-42" } },
+    })
+  })
+
   it.each(["rest_scan_ci_repositories", "rest_set_billing_overage_preference"])(
     "advertises %s as a non-destructive write",
     async (id) => {

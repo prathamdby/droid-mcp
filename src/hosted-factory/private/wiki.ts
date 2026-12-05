@@ -6,10 +6,10 @@
 import * as Schema from "effect/Schema"
 
 import type { TargetRef } from "../../caller/index.ts"
-import { argumentJsonSchema, decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { Definition } from "../../capabilities/index.ts"
 import {
   binderOf,
+  emptyArgumentsContract,
   checkedDecode,
   destructiveAnnotations,
   hostedOperation,
@@ -17,7 +17,6 @@ import {
   jsonOutcome,
   hostedTransport,
   readOnlyAnnotations,
-  schemaOf,
   join,
   segment,
   writeAnnotations,
@@ -93,14 +92,13 @@ const RepoUrl = Schema.NonEmptyString.annotate({
 export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation> => {
   const transport = hostedTransport(ctx)
 
-  const listWikiRuns: Definition<void, HostedOutcome> = hostedOperation(ctx, {
+  const listWikiRuns: Definition<void, HostedOutcome> = hostedOperation<void>(ctx, {
     id: "rest_list_wiki_runs",
     description: "List the latest wiki generation runs of the organization." + UNVERIFIED,
-    inputSchema: schemaOf({}),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
-    decode: decodeEmptyArguments,
+    decode: emptyArgumentsContract,
     target: () => wikiTarget,
     perform: () =>
       jsonOutcome(transport, "rest_list_wiki_runs", {
@@ -118,27 +116,27 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
     body: Schema.optionalKey(JsonBody),
   })
 
-  const createWikiRun: Definition<OptionalBodyInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_create_wiki_run",
-    confirmation: { kind: "spending" },
-    description:
-      "Start a wiki generation run for a connected repository, for example with " +
-      "`body: { repoUrl }`. Check rest_get_wiki_upload_access first." +
-      UNVERIFIED,
-    inputSchema: schemaOf({ body: { type: "object" } }),
-    annotations: writeAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(optionalBodySchema, "arguments do not match the schema"),
-    target: () => wikiTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_create_wiki_run", {
-        method: "POST",
-        path: WIKI,
-        query: [],
-        body: input.body,
-      }),
-  })
+  const createWikiRun: Definition<OptionalBodyInput, HostedOutcome> =
+    hostedOperation<OptionalBodyInput>(ctx, {
+      id: "rest_create_wiki_run",
+      confirmation: { kind: "spending" },
+      description:
+        "Start a wiki generation run for a connected repository, for example with " +
+        "`body: { repoUrl }`. Check rest_get_wiki_upload_access first." +
+        UNVERIFIED,
+      annotations: writeAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(optionalBodySchema, "arguments do not match the schema"),
+      target: () => wikiTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_create_wiki_run", {
+          method: "POST",
+          path: WIKI,
+          query: [],
+          body: input.body,
+        }),
+    })
 
   interface WikiRunInput {
     readonly wikiRunId: string
@@ -149,10 +147,9 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
   const wikiRunCheck = (input: WikiRunInput): string | undefined =>
     firstIdProblem([["wikiRunId", input.wikiRunId]])
 
-  const getWikiRun: Definition<WikiRunInput, HostedOutcome> = hostedOperation(ctx, {
+  const getWikiRun: Definition<WikiRunInput, HostedOutcome> = hostedOperation<WikiRunInput>(ctx, {
     id: "rest_get_wiki_run",
     description: "Read the status and output metadata of one wiki run." + UNVERIFIED,
-    inputSchema: schemaOf({ wikiRunId: { type: "string" } }),
     annotations: readOnlyAnnotations,
     effect: "read",
     replay: "safe_read",
@@ -171,92 +168,90 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
     readonly body?: Schema.Json
   }
 
-  const deleteWikiRun: Definition<DeleteWikiRunInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_delete_wiki_run",
-    confirmation: { kind: "destructive" },
-    description:
-      "Delete a wiki run and its generated pages. Destructive; confirm before calling." +
-      UNVERIFIED,
-    inputSchema: schemaOf({
-      wikiRunId: { type: "string" },
-      body: { type: "object" },
-    }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({
-        wikiRunId: HostedId,
-        body: Schema.optionalKey(JsonBody),
-      }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["wikiRunId", input.wikiRunId]]),
-    ),
-    target: (input) => wikiRunTarget(input.wikiRunId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_delete_wiki_run", {
-        method: "DELETE",
-        path: wikiRunPath(input.wikiRunId),
-        query: [],
-        body: input.body,
-      }),
-  })
+  const deleteWikiRun: Definition<DeleteWikiRunInput, HostedOutcome> =
+    hostedOperation<DeleteWikiRunInput>(ctx, {
+      id: "rest_delete_wiki_run",
+      confirmation: { kind: "destructive" },
+      description:
+        "Delete a wiki run and its generated pages. Destructive; confirm before calling." +
+        UNVERIFIED,
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        Schema.Struct({
+          wikiRunId: HostedId,
+          body: Schema.optionalKey(JsonBody),
+        }),
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["wikiRunId", input.wikiRunId]]),
+      ),
+      target: (input) => wikiRunTarget(input.wikiRunId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_delete_wiki_run", {
+          method: "DELETE",
+          path: wikiRunPath(input.wikiRunId),
+          query: [],
+          body: input.body,
+        }),
+    })
 
-  const exportWikiRun: Definition<WikiRunInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_export_wiki_run",
-    description:
-      "Download a wiki run's generated files. A ZIP archive comes back as { encoding: " +
-      "'base64', contentType, sizeBytes, data }; a JSON answer is returned as is." +
-      UNVERIFIED,
-    inputSchema: schemaOf({ wikiRunId: { type: "string" } }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(wikiRunInputSchema, "arguments do not match the schema", wikiRunCheck),
-    target: (input) => wikiRunTarget(input.wikiRunId),
-    perform: (input) =>
-      jsonOrBinaryOutcome(transport, "rest_export_wiki_run", {
-        method: "GET",
-        path: wikiRunPath(input.wikiRunId) + "/export",
-        query: [],
-      }),
-  })
+  const exportWikiRun: Definition<WikiRunInput, HostedOutcome> = hostedOperation<WikiRunInput>(
+    ctx,
+    {
+      id: "rest_export_wiki_run",
+      description:
+        "Download a wiki run's generated files. A ZIP archive comes back as { encoding: " +
+        "'base64', contentType, sizeBytes, data }; a JSON answer is returned as is." +
+        UNVERIFIED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(wikiRunInputSchema, "arguments do not match the schema", wikiRunCheck),
+      target: (input) => wikiRunTarget(input.wikiRunId),
+      perform: (input) =>
+        jsonOrBinaryOutcome(transport, "rest_export_wiki_run", {
+          method: "GET",
+          path: wikiRunPath(input.wikiRunId) + "/export",
+          query: [],
+        }),
+    },
+  )
 
   interface WikiPageInput {
     readonly wikiRunId: string
     readonly pageId: string
   }
 
-  const getWikiPage: Definition<WikiPageInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_get_wiki_page",
-    description: "Read one generated page of a wiki run." + UNVERIFIED,
-    inputSchema: schemaOf({
-      wikiRunId: { type: "string" },
-      pageId: { type: "string" },
-    }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      Schema.Struct({
-        wikiRunId: HostedId,
-        pageId: HostedId,
-      }),
-      "arguments do not match the schema",
-      (input) =>
-        firstIdProblem([
-          ["wikiRunId", input.wikiRunId],
-          ["pageId", input.pageId],
-        ]),
-    ),
-    target: (input) => wikiRunTarget(input.wikiRunId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_get_wiki_page", {
-        method: "GET",
-        path: join(wikiRunPath(input.wikiRunId), "/pages/", segment(input.pageId)),
-        query: [],
-      }),
-  })
+  const getWikiPage: Definition<WikiPageInput, HostedOutcome> = hostedOperation<WikiPageInput>(
+    ctx,
+    {
+      id: "rest_get_wiki_page",
+      description: "Read one generated page of a wiki run." + UNVERIFIED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        Schema.Struct({
+          wikiRunId: HostedId,
+          pageId: HostedId,
+        }),
+        "arguments do not match the schema",
+        (input) =>
+          firstIdProblem([
+            ["wikiRunId", input.wikiRunId],
+            ["pageId", input.pageId],
+          ]),
+      ),
+      target: (input) => wikiRunTarget(input.wikiRunId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_get_wiki_page", {
+          method: "GET",
+          path: join(wikiRunPath(input.wikiRunId), "/pages/", segment(input.pageId)),
+          query: [],
+        }),
+    },
+  )
 
   const searchWikiRunSchema = Schema.Struct({
     wikiRunId: HostedId,
@@ -265,44 +260,40 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
 
   type SearchWikiRunInput = typeof searchWikiRunSchema.Type
 
-  const searchWikiRun: Definition<SearchWikiRunInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_search_wiki_run",
-    description:
-      "Search the generated pages of a wiki run; pass the search terms in `query.q`." + UNVERIFIED,
-    inputSchema: argumentJsonSchema(searchWikiRunSchema),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(searchWikiRunSchema, "arguments do not match the schema", (input) =>
-      extraQueryProblem(input.query, ["wikiRunId"]),
-    ),
-    target: (input) => wikiRunTarget(input.wikiRunId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_search_wiki_run", {
-        method: "GET",
-        path: wikiRunPath(input.wikiRunId) + "/search",
-        query: queryEntries(Object.entries(input.query ?? {})),
-      }),
-  })
+  const searchWikiRun: Definition<SearchWikiRunInput, HostedOutcome> =
+    hostedOperation<SearchWikiRunInput>(ctx, {
+      id: "rest_search_wiki_run",
+      description:
+        "Search the generated pages of a wiki run; pass the search terms in `query.q`." +
+        UNVERIFIED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(searchWikiRunSchema, "arguments do not match the schema", (input) =>
+        extraQueryProblem(input.query, ["wikiRunId"]),
+      ),
+      target: (input) => wikiRunTarget(input.wikiRunId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_search_wiki_run", {
+          method: "GET",
+          path: wikiRunPath(input.wikiRunId) + "/search",
+          query: queryEntries(Object.entries(input.query ?? {})),
+        }),
+    })
 
   interface UpdateWikiPrivacyInput {
     readonly wikiRunId: string
     readonly body?: Schema.Json
   }
 
-  const updateWikiPrivacy: Definition<UpdateWikiPrivacyInput, HostedOutcome> = hostedOperation(
-    ctx,
-    {
+  const updateWikiPrivacy: Definition<UpdateWikiPrivacyInput, HostedOutcome> =
+    hostedOperation<UpdateWikiPrivacyInput>(ctx, {
       id: "rest_update_wiki_privacy",
       confirmation: { kind: "shared_impact" },
       description:
         "Change who can read a generated wiki; a wider level can expose its documentation. " +
         "Destructive; confirm before calling." +
         UNVERIFIED,
-      inputSchema: schemaOf({
-        wikiRunId: { type: "string" },
-        body: { type: "object" },
-      }),
       annotations: destructiveAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -322,49 +313,46 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
           query: [],
           body: input.body,
         }),
-    },
-  )
+    })
 
   interface WikiHistoryInput {
     readonly repoUrl: string
   }
 
-  const listWikiHistory: Definition<WikiHistoryInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_list_wiki_history",
-    description:
-      "List the wiki runs of one repository. `repoUrl` is sent as a single encoded path " +
-      "segment, so pass the full URL unchanged." +
-      UNVERIFIED,
-    inputSchema: schemaOf({ repoUrl: { type: "string" } }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      Schema.Struct({ repoUrl: RepoUrl }),
-      "arguments do not match the schema",
-      (input) => repoUrlProblem("repoUrl", input.repoUrl),
-    ),
-    target: () => wikiTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_list_wiki_history", {
-        method: "GET",
-        path: join(WIKI, "/history/", segment(input.repoUrl)),
-        query: [],
-      }),
-  })
+  const listWikiHistory: Definition<WikiHistoryInput, HostedOutcome> =
+    hostedOperation<WikiHistoryInput>(ctx, {
+      id: "rest_list_wiki_history",
+      description:
+        "List the wiki runs of one repository. `repoUrl` is sent as a single encoded path " +
+        "segment, so pass the full URL unchanged." +
+        UNVERIFIED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        Schema.Struct({ repoUrl: RepoUrl }),
+        "arguments do not match the schema",
+        (input) => repoUrlProblem("repoUrl", input.repoUrl),
+      ),
+      target: () => wikiTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_list_wiki_history", {
+          method: "GET",
+          path: join(WIKI, "/history/", segment(input.repoUrl)),
+          query: [],
+        }),
+    })
 
   interface WikiUploadAccessInput {
     readonly repoUrl: string
   }
 
-  const getWikiUploadAccess: Definition<WikiUploadAccessInput, HostedOutcome> = hostedOperation(
-    ctx,
-    {
+  const getWikiUploadAccess: Definition<WikiUploadAccessInput, HostedOutcome> =
+    hostedOperation<WikiUploadAccessInput>(ctx, {
       id: "rest_get_wiki_upload_access",
       description:
         "Check whether the caller may upload a wiki for `repoUrl`, the URL later passed to " +
         "rest_create_wiki_run. Answers { allowed: true } or a rejection.",
-      inputSchema: schemaOf({ repoUrl: { type: "string" } }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
@@ -380,18 +368,15 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
           path: WIKI + "/upload-access",
           query: queryEntries([["repoUrl", input.repoUrl]]),
         }),
-    },
-  )
+    })
 
-  const createWikiVideoUploadUrl: Definition<OptionalBodyInput, HostedOutcome> = hostedOperation(
-    ctx,
-    {
+  const createWikiVideoUploadUrl: Definition<OptionalBodyInput, HostedOutcome> =
+    hostedOperation<OptionalBodyInput>(ctx, {
       id: "rest_create_wiki_video_upload_url",
       description:
         "Create a temporary upload URL for a generated wiki video. The URL is returned, never " +
         "fetched." +
         UNVERIFIED,
-      inputSchema: schemaOf({ body: { type: "object" } }),
       annotations: writeAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -404,8 +389,7 @@ export const wikiBinders = (ctx: OperationContext): ReadonlyArray<BindOperation>
           query: [],
           body: input.body,
         }),
-    },
-  )
+    })
 
   return [
     binderOf(listWikiRuns),

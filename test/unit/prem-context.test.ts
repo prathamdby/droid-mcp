@@ -392,6 +392,29 @@ describe("prem-context", () => {
   })
 
   describe("binding and assembly", () => {
+    it("advertises the document write's required fields from its decoder", async () => {
+      const harness = await makeHarness(api)
+
+      const description = await Effect.runPromise(
+        harness.services.capabilities.describe(
+          harness.catalog,
+          harness.who,
+          "context_create_document",
+        ),
+      )
+
+      expect(description.inputSchema).toMatchObject({
+        additionalProperties: false,
+        required: ["spaceId", "path"],
+        properties: { body: { type: "string" }, fileId: { type: "string" } },
+      })
+      expect(
+        expectFailure(await invoke(harness, "context_create_document", { spaceId: "space-1" }))
+          ._tag,
+      ).toBe("InvalidInput")
+      expect(api.requests).toHaveLength(0)
+    })
+
     it("binds all eighteen context operations cleanly into one catalog", async () => {
       const harness = await makeHarness(api)
 

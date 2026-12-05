@@ -426,7 +426,11 @@ const buildDefinition = (
     ? { ...baseFacts, prerequisite: { edition: "droid-v1" } }
     : baseFacts
 
-  const decode = decodeParams(method, binding)
+  const decode = (input: Schema.Json) =>
+    decodeParams(
+      method,
+      binding,
+    )(input).pipe(Effect.flatMap((decoded) => admitPaths(ctx.workspaces, method, decoded)))
 
   const demand = (input: Readonly<Record<string, Schema.Json>>): Demand => {
     const base: Demand = { effect: semantics.effect, operation: method }
@@ -525,12 +529,13 @@ const buildDefinition = (
   const definition: Definition<Readonly<Record<string, Schema.Json>>, Schema.Json> = {
     facts,
     confirmation:
-      semantics.confirmation === undefined ? undefined : { kind: semantics.confirmation },
+      semantics.confirmation === undefined
+        ? undefined
+        : { kind: semantics.confirmation, effectiveTarget: (input) => input },
     decode,
     target: () => targetRef,
     demand,
-    evidence: (_who, input) =>
-      Effect.andThen(admitPaths(ctx.workspaces, method, input), () => evidence(input)),
+    evidence: (_who, input) => evidence(input),
     sensitiveInputValues: (input) => submittedSecrets(method, input),
     perform,
     classify: (_input, output) => {

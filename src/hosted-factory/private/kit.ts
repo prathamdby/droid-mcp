@@ -16,6 +16,9 @@ import type { TargetRef } from "../../caller/index.ts"
 import {
   DeliveryUncertain,
   InvalidInput,
+  EmptyArguments,
+  decodeEmptyArguments,
+  argumentJsonSchema,
   MalformedPeerReply,
   OperationDenied,
   PeerFailure,
@@ -27,7 +30,6 @@ import type {
   CapabilitiesApi,
   ConfirmationPolicy,
   Definition,
-  JsonSchemaObject,
   OperationAnnotations,
   OperationFacts,
   OperationFailure,
@@ -311,6 +313,11 @@ export const jsonOrBinaryOutcome = (
 // Input decoding
 // ---------------------------------------------------------------------------
 
+interface ArgumentContract<I> {
+  readonly inputSchema: ReturnType<typeof argumentJsonSchema>
+  readonly decode: (input: Schema.Json) => Effect.Effect<I, InvalidInput>
+}
+
 interface PlainFields {
   readonly [name: PropertyKey]: Schema.Top & { readonly DecodingServices: never }
 }
@@ -321,13 +328,13 @@ interface PlainFields {
  * cross-field check — where nested target ids are rejected — fully typed,
  * and any failure precedes every other gate.
  */
-export const checkedDecode =
-  <const Fields extends PlainFields>(
-    schema: Schema.Struct<Fields>,
-    why: string,
-    check?: (input: Schema.Struct<Fields>["Type"]) => string | undefined,
-  ) =>
-  (input: Schema.Json): Effect.Effect<Schema.Struct<Fields>["Type"], InvalidInput> => {
+export const checkedDecode = <const Fields extends PlainFields>(
+  schema: Schema.Struct<Fields>,
+  why: string,
+  check?: (input: Schema.Struct<Fields>["Type"]) => string | undefined,
+): ArgumentContract<Schema.Struct<Fields>["Type"]> => ({
+  inputSchema: argumentJsonSchema(schema),
+  decode: (input) => {
     const problem = unicodeProblem(input)
 
     if (problem !== undefined) return Effect.fail(new InvalidInput({ message: problem }))
@@ -342,7 +349,13 @@ export const checkedDecode =
     return cross === undefined
       ? Effect.succeed(typed)
       : Effect.fail(new InvalidInput({ message: cross }))
-  }
+  },
+})
+
+export const emptyArgumentsContract = {
+  inputSchema: argumentJsonSchema(EmptyArguments),
+  decode: decodeEmptyArguments,
+}
 
 // ---------------------------------------------------------------------------
 // Shared facts
@@ -383,15 +396,6 @@ export const destructiveIdempotentAnnotations: OperationAnnotations = {
   openWorldHint: true,
 }
 
-/** Discovery schema placeholder; the typed codec is authoritative. */
-export const schemaOf = (properties: {
-  readonly [key: string]: Schema.Json
-}): JsonSchemaObject => ({
-  type: "object",
-  properties,
-  additionalProperties: false,
-})
-
 export const segment = (value: string): string | undefined => encodePathSegment(value)
 
 export const join = (...parts: ReadonlyArray<string | undefined>): string | undefined =>
@@ -405,11 +409,10 @@ export interface OperationParts<I> {
   readonly id: string
   readonly confirmation?: ConfirmationPolicy<I>
   readonly description: string
-  readonly inputSchema: JsonSchemaObject
   readonly annotations: OperationAnnotations
   readonly effect: EffectKind
   readonly replay: ReplayPolicy
-  readonly decode: (input: Schema.Json) => Effect.Effect<I, InvalidInput>
+  readonly decode: ArgumentContract<I>
   readonly target: (input: I) => TargetRef
   readonly perform: (input: I) => Effect.Effect<HostedOutcome, Failure>
   readonly demand?: (input: I) => { readonly effect: EffectKind }
@@ -433,7 +436,7 @@ export const hostedOperation = <I>(
     id: parts.id,
     family: "rest",
     description: parts.description,
-    inputSchema: parts.inputSchema,
+    inputSchema: parts.decode.inputSchema,
     effect: parts.effect,
     replay: parts.replay,
     annotations: parts.annotations,
@@ -445,7 +448,7 @@ export const hostedOperation = <I>(
   return {
     facts,
     confirmation: parts.confirmation,
-    decode: parts.decode,
+    decode: parts.decode.decode,
     target: parts.target,
     demand: parts.demand ?? (() => ({ effect: parts.effect })),
     sensitiveInputValues: parts.sensitiveValues,

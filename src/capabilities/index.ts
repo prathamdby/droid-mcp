@@ -59,7 +59,7 @@ import type { AuthorityUnverifiable, Denied } from "../authority/index.ts"
 import { Callers, NotVisible } from "../caller/index.ts"
 import type { Caller, CallerId, Conversation, TargetRef } from "../caller/index.ts"
 import type { DelegationUnavailable } from "../caller/index.ts"
-import { Disclosure, ReleasePayload } from "../disclosure/index.ts"
+import { Disclosure, ReleasePayload, releasedJson } from "../disclosure/index.ts"
 import type { Audience, JsonProtection, Released } from "../disclosure/index.ts"
 import type { DisclosureRefused, ProtectedBytes } from "../disclosure/index.ts"
 import { Guidance } from "../guidance/index.ts"
@@ -85,7 +85,7 @@ export const isArgumentObject = (
 }
 
 /** Effect's zero-field Struct does not check excess properties. */
-const EmptyArguments = Schema.Record(Schema.String, Schema.Never)
+export const EmptyArguments = Schema.Record(Schema.String, Schema.Never)
 
 /** The complete runtime vocabulary of operation families. */
 export const OPERATION_FAMILIES = [
@@ -477,6 +477,7 @@ export type InvocationFailure =
 export const CONFIRMATION_FIELD = "confirmToken"
 
 export interface ConfirmationPolicy<I> {
+  readonly effectiveTarget?: (input: I) => Schema.Json
   readonly kind: "destructive" | "spending" | "shared_impact"
   /** An optional safe summary of the action's specific target, without secret values. */
   readonly describe?: (input: I) => string
@@ -547,11 +548,15 @@ const makeConfirmationGate = (
     target: TargetRef,
     args: Schema.Json,
     token: string | undefined,
-    summarize: () => string,
+    details: { readonly summary: string; readonly target: Schema.Json },
+    effectiveTarget: Schema.Json,
   ): Effect.Effect<Schema.Json | undefined, ConfirmationInvalid> =>
     Clock.clockWith((clock) =>
       Effect.suspend(() => {
-        const argsHash = sha256(canonicalJson([target.kind, target.id, args]))
+        const argsHash = sha256(
+          canonicalJson([target.kind, target.id, target.scope ?? null, args, effectiveTarget]),
+        )
+
         const now = clock.currentTimeMillisUnsafe()
 
         if (token !== undefined) {
@@ -590,7 +595,7 @@ const makeConfirmationGate = (
           expiresAt,
           operation,
           impactKind,
-          summary: summarize(),
+          ...details,
           nextStep:
             "Show this preview to the user, get their explicit approval, and re-run with the exact same arguments plus confirmToken.",
         })
@@ -605,10 +610,63 @@ const previewProtection: JsonProtection = {
     "expiresAt",
     "operation",
     "impactKind",
+    "target",
     "summary",
     "nextStep",
   ],
   atomicKeys: [CONFIRMATION_FIELD],
+}
+
+const targetFields: ReadonlySet<string> = new Set([
+  "automationDirName",
+  "automationId",
+  "basePath",
+  "branch",
+  "branchName",
+  "computerId",
+  "cronId",
+  "cwd",
+  "documentId",
+  "environmentId",
+  "fileId",
+  "groupId",
+  "keyId",
+  "name",
+  "operationId",
+  "organizationId",
+  "path",
+  "profileId",
+  "repoName",
+  "serverName",
+  "serviceAccountId",
+  "sessionId",
+  "spaceId",
+  "templateId",
+  "userId",
+  "wikiRunId",
+  "workingDirectory",
+  "workstreamId",
+  "worktreePath",
+])
+
+const previewTarget = (target: TargetRef, args: Schema.Json) => {
+  const fields: Array<readonly [string, string]> = []
+
+  const collect = (input: Schema.Json, prefix: string): void => {
+    if (!isArgumentObject(input)) return
+
+    for (const [key, value] of Object.entries(input)) {
+      if (targetFields.has(key) && Predicate.isString(value)) {
+        fields.push([prefix + key, value])
+      } else if (key === "body" || key === "source") {
+        collect(value, prefix + key + ".")
+      }
+    }
+  }
+
+  collect(args, "")
+
+  return { kind: target.kind, id: target.id, fields: Object.fromEntries(fields) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,11 +1281,45 @@ export const makeCapabilitiesLayer = (
             const grant = yield* gates.decide(who.caller, target, demand, evidence)
 
             if (confirmation !== undefined && confirm !== undefined) {
-              const summarize = () =>
+              const summary =
                 confirmation.describe?.(decoded) ??
-                `${definition.facts.id} on ${target.kind}/${target.id.slice(0, 120)}`
+                `${definition.facts.id} on ${target.scope ?? target.id}`
 
-              const preview = yield* confirm(who.caller.id, target, args, token, summarize)
+              const sensitiveValues = yield* installationSensitiveValues()
+
+              const effectiveTarget = confirmation.effectiveTarget?.(decoded) ?? args
+              const details = { summary, target: previewTarget(target, effectiveTarget) }
+
+              const safe =
+                token === undefined
+                  ? yield* gates.release(who, {
+                      payload: ReleasePayload.JsonValue({ value: details }),
+                      sensitiveValues: [...sensitiveValues, ...performedSensitiveValues],
+                      jsonProtection: { fixedKeys: ["summary", "target"] },
+                    })
+                  : undefined
+
+              const released =
+                safe === undefined ? undefined : Option.getOrUndefined(releasedJson(safe))
+
+              const clean =
+                released !== undefined && isArgumentObject(released) ? released : undefined
+
+              const previewDetails = {
+                summary: Predicate.isString(clean?.["summary"])
+                  ? clean["summary"]
+                  : definition.facts.id,
+                target: clean?.["target"] ?? null,
+              }
+
+              const preview = yield* confirm(
+                who.caller.id,
+                target,
+                args,
+                token,
+                previewDetails,
+                effectiveTarget,
+              )
 
               if (preview !== undefined) {
                 const releasePreview = (
@@ -1237,7 +1329,14 @@ export const makeCapabilitiesLayer = (
                     const candidate =
                       attempt === 0
                         ? preview
-                        : yield* confirm(who.caller.id, target, args, undefined, summarize)
+                        : yield* confirm(
+                            who.caller.id,
+                            target,
+                            args,
+                            undefined,
+                            previewDetails,
+                            effectiveTarget,
+                          )
 
                     if (candidate === undefined) return yield* invalidConfirmation()
 

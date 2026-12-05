@@ -17,7 +17,6 @@ import {
   jsonOutcome,
   hostedTransport,
   readOnlyAnnotations,
-  schemaOf,
   join,
   segment,
   writeAnnotations,
@@ -70,38 +69,34 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     readonly cursor?: string
   }
 
-  const listRemoteSessions: Definition<ListSessionsInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_list_remote_sessions",
-    description: "List hosted sessions across the account's computers, newest first." + HOSTED,
-    inputSchema: schemaOf({
-      computerId: { type: "string" },
-      limit: { type: "number" },
-      cursor: { type: "string" },
-    }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      Schema.Struct({
-        computerId: Schema.optionalKey(HostedId),
-        limit: Schema.optionalKey(PageLimit),
-        cursor: Schema.optionalKey(Cursor),
-      }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["computerId", input.computerId]]),
-    ),
-    target: () => sessionsTarget,
-    perform: (input) =>
-      jsonOutcome(transport, "rest_list_remote_sessions", {
-        method: "GET",
-        path: SESSIONS,
-        query: queryEntries([
-          ["computerId", input.computerId],
-          ["limit", input.limit],
-          ["cursor", input.cursor],
-        ]),
-      }),
-  })
+  const listRemoteSessions: Definition<ListSessionsInput, HostedOutcome> =
+    hostedOperation<ListSessionsInput>(ctx, {
+      id: "rest_list_remote_sessions",
+      description: "List hosted sessions across the account's computers, newest first." + HOSTED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        Schema.Struct({
+          computerId: Schema.optionalKey(HostedId),
+          limit: Schema.optionalKey(PageLimit),
+          cursor: Schema.optionalKey(Cursor),
+        }),
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["computerId", input.computerId]]),
+      ),
+      target: () => sessionsTarget,
+      perform: (input) =>
+        jsonOutcome(transport, "rest_list_remote_sessions", {
+          method: "GET",
+          path: SESSIONS,
+          query: queryEntries([
+            ["computerId", input.computerId],
+            ["limit", input.limit],
+            ["cursor", input.cursor],
+          ]),
+        }),
+    })
 
   interface CreateSessionInput {
     readonly body: {
@@ -111,46 +106,48 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     }
   }
 
-  const createRemoteSession: Definition<CreateSessionInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_create_remote_session",
-    confirmation: { kind: "spending" },
-    description:
-      "Create a hosted session on the cloud computer `computerId`, optionally in `cwd` and " +
-      "with `sessionSettings` such as the model." +
-      HOSTED,
-    inputSchema: schemaOf({ body: { type: "object" } }),
-    annotations: writeAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({
-        body: Schema.Struct({
-          computerId: HostedId,
-          cwd: Schema.optionalKey(Schema.String),
-          sessionSettings: Schema.optionalKey(SessionSettings),
+  const createRemoteSession: Definition<CreateSessionInput, HostedOutcome> =
+    hostedOperation<CreateSessionInput>(ctx, {
+      id: "rest_create_remote_session",
+      confirmation: { kind: "spending" },
+      description:
+        "Create a hosted session on the cloud computer `computerId`, optionally in `cwd` and " +
+        "with `sessionSettings` such as the model." +
+        HOSTED,
+      annotations: writeAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        Schema.Struct({
+          body: Schema.Struct({
+            computerId: HostedId,
+            cwd: Schema.optionalKey(Schema.String),
+            sessionSettings: Schema.optionalKey(SessionSettings),
+          }),
         }),
-      }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["body.computerId", input.body.computerId]]),
-    ),
-    target: () => sessionsTarget,
-    perform: (input) => {
-      const entries: Array<readonly [string, Schema.Json]> = [["computerId", input.body.computerId]]
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["body.computerId", input.body.computerId]]),
+      ),
+      target: () => sessionsTarget,
+      perform: (input) => {
+        const entries: Array<readonly [string, Schema.Json]> = [
+          ["computerId", input.body.computerId],
+        ]
 
-      if (input.body.cwd !== undefined) entries.push(["cwd", input.body.cwd])
+        if (input.body.cwd !== undefined) entries.push(["cwd", input.body.cwd])
 
-      if (input.body.sessionSettings !== undefined) {
-        entries.push(["sessionSettings", input.body.sessionSettings])
-      }
+        if (input.body.sessionSettings !== undefined) {
+          entries.push(["sessionSettings", input.body.sessionSettings])
+        }
 
-      return jsonOutcome(transport, "rest_create_remote_session", {
-        method: "POST",
-        path: SESSIONS,
-        query: [],
-        body: Object.fromEntries(entries),
-      })
-    },
-  })
+        return jsonOutcome(transport, "rest_create_remote_session", {
+          method: "POST",
+          path: SESSIONS,
+          query: [],
+          body: Object.fromEntries(entries),
+        })
+      },
+    })
 
   interface SessionInput {
     readonly sessionId: string
@@ -168,25 +165,24 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
       ["computerId", input.computerId],
     ])
 
-  const getRemoteSession: Definition<SessionInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_get_remote_session",
-    description: "Read one hosted session, including its status and settings." + HOSTED,
-    inputSchema: schemaOf({
-      sessionId: { type: "string" },
-      computerId: { type: "string" },
-    }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(sessionInputSchema, "arguments do not match the schema", sessionCheck),
-    target: (input) => sessionTarget(input.sessionId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_get_remote_session", {
-        method: "GET",
-        path: sessionPath(input.sessionId),
-        query: queryEntries([["computerId", input.computerId]]),
-      }),
-  })
+  const getRemoteSession: Definition<SessionInput, HostedOutcome> = hostedOperation<SessionInput>(
+    ctx,
+    {
+      id: "rest_get_remote_session",
+      description: "Read one hosted session, including its status and settings." + HOSTED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(sessionInputSchema, "arguments do not match the schema", sessionCheck),
+      target: (input) => sessionTarget(input.sessionId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_get_remote_session", {
+          method: "GET",
+          path: sessionPath(input.sessionId),
+          query: queryEntries([["computerId", input.computerId]]),
+        }),
+    },
+  )
 
   interface UpdateSessionInput {
     readonly sessionId: string
@@ -195,70 +191,64 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     }
   }
 
-  const updateRemoteSession: Definition<UpdateSessionInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_update_remote_session",
-    confirmation: { kind: "shared_impact" },
-    description: "Change a hosted session's settings." + HOSTED,
-    inputSchema: schemaOf({
-      sessionId: { type: "string" },
-      body: { type: "object" },
-    }),
-    annotations: writeAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(
-      Schema.Struct({
-        sessionId: HostedId,
-        body: Schema.Struct({
-          sessionSettings: Schema.optionalKey(SessionSettings),
+  const updateRemoteSession: Definition<UpdateSessionInput, HostedOutcome> =
+    hostedOperation<UpdateSessionInput>(ctx, {
+      id: "rest_update_remote_session",
+      confirmation: { kind: "shared_impact" },
+      description: "Change a hosted session's settings." + HOSTED,
+      annotations: writeAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(
+        Schema.Struct({
+          sessionId: HostedId,
+          body: Schema.Struct({
+            sessionSettings: Schema.optionalKey(SessionSettings),
+          }),
         }),
-      }),
-      "arguments do not match the schema",
-      (input) => firstIdProblem([["sessionId", input.sessionId]]),
-    ),
-    target: (input) => sessionTarget(input.sessionId),
-    perform: (input) => {
-      const entries: Array<readonly [string, Schema.Json]> = []
-
-      if (input.body.sessionSettings !== undefined) {
-        entries.push(["sessionSettings", input.body.sessionSettings])
-      }
-
-      return jsonOutcome(transport, "rest_update_remote_session", {
-        method: "PATCH",
-        path: sessionPath(input.sessionId),
-        query: [],
-        body: Object.fromEntries(entries),
-      })
-    },
-  })
-
-  const deleteRemoteSession: Definition<SessionInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_delete_remote_session",
-    confirmation: { kind: "destructive" },
-    description:
-      "Delete a hosted session and its messages. Destructive; confirm before calling." + HOSTED,
-    inputSchema: schemaOf({
-      sessionId: { type: "string" },
-      computerId: { type: "string" },
-    }),
-    annotations: destructiveAnnotations,
-    effect: "write",
-    replay: "no_retry",
-    decode: checkedDecode(sessionInputSchema, "arguments do not match the schema", sessionCheck),
-    target: (input) => sessionTarget(input.sessionId),
-    perform: (input) =>
-      jsonOutcome(
-        transport,
-        "rest_delete_remote_session",
-        {
-          method: "DELETE",
-          path: sessionPath(input.sessionId),
-          query: queryEntries([["computerId", input.computerId]]),
-        },
-        { emptyResponse: true },
+        "arguments do not match the schema",
+        (input) => firstIdProblem([["sessionId", input.sessionId]]),
       ),
-  })
+      target: (input) => sessionTarget(input.sessionId),
+      perform: (input) => {
+        const entries: Array<readonly [string, Schema.Json]> = []
+
+        if (input.body.sessionSettings !== undefined) {
+          entries.push(["sessionSettings", input.body.sessionSettings])
+        }
+
+        return jsonOutcome(transport, "rest_update_remote_session", {
+          method: "PATCH",
+          path: sessionPath(input.sessionId),
+          query: [],
+          body: Object.fromEntries(entries),
+        })
+      },
+    })
+
+  const deleteRemoteSession: Definition<SessionInput, HostedOutcome> =
+    hostedOperation<SessionInput>(ctx, {
+      id: "rest_delete_remote_session",
+      confirmation: { kind: "destructive" },
+      description:
+        "Delete a hosted session and its messages. Destructive; confirm before calling." + HOSTED,
+      annotations: destructiveAnnotations,
+      effect: "write",
+      replay: "no_retry",
+      decode: checkedDecode(sessionInputSchema, "arguments do not match the schema", sessionCheck),
+      target: (input) => sessionTarget(input.sessionId),
+      perform: (input) =>
+        jsonOutcome(
+          transport,
+          "rest_delete_remote_session",
+          {
+            method: "DELETE",
+            path: sessionPath(input.sessionId),
+            query: queryEntries([["computerId", input.computerId]]),
+          },
+          { emptyResponse: true },
+        ),
+    })
 
   interface InterruptSessionInput {
     readonly sessionId: string
@@ -274,7 +264,6 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     {
       id: "rest_interrupt_remote_session",
       description: "Stop the hosted session's current turn; returns its new status." + HOSTED,
-      inputSchema: schemaOf({ sessionId: { type: "string" } }),
       annotations: idempotentWriteAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -309,13 +298,6 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
         "Page through a hosted session's messages, optionally only one `role`. Pass the " +
         "returned `pagination.nextCursor` as `cursor` for the next page." +
         HOSTED,
-      inputSchema: schemaOf({
-        sessionId: { type: "string" },
-        limit: { type: "number" },
-        cursor: { type: "string" },
-        computerId: { type: "string" },
-        role: { type: "string" },
-      }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",
@@ -367,10 +349,6 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
         "session and start its turn. Returns the message id and session status; read replies " +
         "with rest_list_remote_session_messages." +
         HOSTED,
-      inputSchema: schemaOf({
-        sessionId: { type: "string" },
-        body: { type: "object" },
-      }),
       annotations: writeAnnotations,
       effect: "write",
       replay: "no_retry",
@@ -415,39 +393,35 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
     readonly computerId?: string
   }
 
-  const getRemoteSessionMessage: Definition<GetMessageInput, HostedOutcome> = hostedOperation(ctx, {
-    id: "rest_get_remote_session_message",
-    description: "Read one message of a hosted session." + HOSTED,
-    inputSchema: schemaOf({
-      sessionId: { type: "string" },
-      messageId: { type: "string" },
-      computerId: { type: "string" },
-    }),
-    annotations: readOnlyAnnotations,
-    effect: "read",
-    replay: "safe_read",
-    decode: checkedDecode(
-      Schema.Struct({
-        sessionId: HostedId,
-        messageId: HostedId,
-        computerId: Schema.optionalKey(HostedId),
-      }),
-      "arguments do not match the schema",
-      (input) =>
-        firstIdProblem([
-          ["sessionId", input.sessionId],
-          ["messageId", input.messageId],
-          ["computerId", input.computerId],
-        ]),
-    ),
-    target: (input) => sessionTarget(input.sessionId),
-    perform: (input) =>
-      jsonOutcome(transport, "rest_get_remote_session_message", {
-        method: "GET",
-        path: join(sessionPath(input.sessionId), "/messages/", segment(input.messageId)),
-        query: queryEntries([["computerId", input.computerId]]),
-      }),
-  })
+  const getRemoteSessionMessage: Definition<GetMessageInput, HostedOutcome> =
+    hostedOperation<GetMessageInput>(ctx, {
+      id: "rest_get_remote_session_message",
+      description: "Read one message of a hosted session." + HOSTED,
+      annotations: readOnlyAnnotations,
+      effect: "read",
+      replay: "safe_read",
+      decode: checkedDecode(
+        Schema.Struct({
+          sessionId: HostedId,
+          messageId: HostedId,
+          computerId: Schema.optionalKey(HostedId),
+        }),
+        "arguments do not match the schema",
+        (input) =>
+          firstIdProblem([
+            ["sessionId", input.sessionId],
+            ["messageId", input.messageId],
+            ["computerId", input.computerId],
+          ]),
+      ),
+      target: (input) => sessionTarget(input.sessionId),
+      perform: (input) =>
+        jsonOutcome(transport, "rest_get_remote_session_message", {
+          method: "GET",
+          path: join(sessionPath(input.sessionId), "/messages/", segment(input.messageId)),
+          query: queryEntries([["computerId", input.computerId]]),
+        }),
+    })
 
   interface ListChildrenInput {
     readonly sessionId: string
@@ -464,12 +438,6 @@ export const remoteSessionBinders = (ctx: OperationContext): ReadonlyArray<BindO
         "List the child sessions a hosted session started, optionally with artifacts, " +
         "attention state, and usage." +
         HOSTED,
-      inputSchema: schemaOf({
-        sessionId: { type: "string" },
-        includeArtifacts: { type: "boolean" },
-        includeAttention: { type: "boolean" },
-        includeUsage: { type: "boolean" },
-      }),
       annotations: readOnlyAnnotations,
       effect: "read",
       replay: "safe_read",

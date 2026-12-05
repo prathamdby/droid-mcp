@@ -17,6 +17,7 @@ import type { TargetRef } from "../../caller/index.ts"
 import {
   DeliveryUncertain,
   InvalidInput,
+  argumentJsonSchema,
   MalformedPeerReply,
   OperationConflict,
   PeerFailure,
@@ -28,7 +29,6 @@ import type {
   CapabilitiesApi,
   ConfirmationPolicy,
   Definition,
-  JsonSchemaObject,
   OperationAnnotations,
   OperationFailure,
   ProtectValues,
@@ -264,6 +264,11 @@ const jsonCall = (
 // Input decoding helpers
 // ---------------------------------------------------------------------------
 
+interface ArgumentContract<I> {
+  readonly inputSchema: ReturnType<typeof argumentJsonSchema>
+  readonly decode: (input: Schema.Json) => Effect.Effect<I, InvalidInput>
+}
+
 interface PlainFields {
   readonly [name: PropertyKey]: Schema.Top & { readonly DecodingServices: never }
 }
@@ -273,13 +278,13 @@ interface PlainFields {
  * checks. The struct carries its input type, so the decoded value reaches the
  * cross-field check and the operation body fully typed.
  */
-const checkedDecode =
-  <const Fields extends PlainFields>(
-    schema: Schema.Struct<Fields>,
-    why: string,
-    check?: (input: Schema.Struct<Fields>["Type"]) => string | undefined,
-  ) =>
-  (input: Schema.Json): Effect.Effect<Schema.Struct<Fields>["Type"], InvalidInput> => {
+const checkedDecode = <const Fields extends PlainFields>(
+  schema: Schema.Struct<Fields>,
+  why: string,
+  check?: (input: Schema.Struct<Fields>["Type"]) => string | undefined,
+): ArgumentContract<Schema.Struct<Fields>["Type"]> => ({
+  inputSchema: argumentJsonSchema(schema),
+  decode: (input) => {
     const problem = unicodeProblem(input)
 
     if (problem !== undefined) return Effect.fail(new InvalidInput({ message: problem }))
@@ -294,7 +299,8 @@ const checkedDecode =
     return cross === undefined
       ? Effect.succeed(typed)
       : Effect.fail(new InvalidInput({ message: cross }))
-  }
+  },
+})
 
 // ---------------------------------------------------------------------------
 // Shared facts
@@ -439,13 +445,6 @@ const RECEIPT_PROTECTION = protection(["ok", "partIndex", "sizeBytes"])
 
 const OK_PROTECTION = protection(["ok"])
 
-/** Discovery schema placeholder; the typed codec is authoritative. */
-const schemaOf = (properties: { readonly [key: string]: Schema.Json }): JsonSchemaObject => ({
-  type: "object",
-  properties,
-  additionalProperties: false,
-})
-
 // ---------------------------------------------------------------------------
 // Path builders
 // ---------------------------------------------------------------------------
@@ -490,12 +489,11 @@ interface OperationParts<I, O> {
   readonly id: string
   readonly confirmation?: ConfirmationPolicy<I>
   readonly description: string
-  readonly inputSchema: JsonSchemaObject
   readonly annotations: OperationAnnotations
   readonly effect: EffectKind
   readonly replay: ReplayPolicy
   readonly protection?: JsonProtection
-  readonly decode: (input: Schema.Json) => Effect.Effect<I, InvalidInput>
+  readonly decode: ArgumentContract<I>
   readonly target: (input: I) => TargetRef
   readonly demand: (input: I) => Demand
   readonly perform: (input: I, transport: ContextTransport) => Effect.Effect<O, Failure>
@@ -535,12 +533,12 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       id: parts.id,
       family: "context",
       description: parts.description,
-      inputSchema: parts.inputSchema,
+      inputSchema: parts.decode.inputSchema,
       effect: parts.effect,
       replay: parts.replay,
       annotations: parts.annotations,
     },
-    decode: parts.decode,
+    decode: parts.decode.decode,
     target: parts.target,
     demand: parts.demand,
     sensitiveValues: sharedTransport.staticSecretValues,
@@ -605,7 +603,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     description:
       "Create a Context space named `name` (1-120 characters). `accessScope: organization` " +
       "opens it to the whole organization; `members` limits it to its members.",
-    inputSchema: schemaOf({ name: { type: "string" }, accessScope: { type: "string" } }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -642,7 +639,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     description:
       "List the Context spaces the caller can read, as `{ items, nextCursor? }`. One call " +
       "returns one page; pass `nextCursor`, when present, as `cursor` for the next.",
-    inputSchema: schemaOf({ limit: { type: "number" }, cursor: { type: "string" } }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -676,7 +672,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
   const getSpace: Definition<GetSpaceInput, Schema.Json> = operation({
     id: "context_get_space",
     description: "Read one Context space by `spaceId`.",
-    inputSchema: schemaOf({ spaceId: { type: "string" } }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -711,12 +706,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Create a document at `path` in a space, from a text `body` or by committing an " +
       "uploaded file with `fileId` (exactly one). Returns the document metadata, including " +
       "its first `version`.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      path: { type: "string" },
-      body: { type: "string" },
-      fileId: { type: "string" },
-    }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -754,18 +743,15 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     readonly kinds?: ReadonlyArray<"text" | "binary">
   }
 
-  const listDocuments: Definition<ListDocumentsInput, Schema.Json> = operation({
+  const listDocuments: Definition<ListDocumentsInput, Schema.Json> = operation<
+    ListDocumentsInput,
+    Schema.Json
+  >({
     id: "context_list_documents",
     description:
       "List document metadata in a space, ordered by path, as `{ items, nextCursor? }`. " +
       "`kinds` selects `text`, `binary`, or both; the server lists only text by default. " +
       "One call returns one page. The cursor is the last path of the previous page.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      limit: { type: "number" },
-      cursor: { type: "string" },
-      kinds: { type: "array" },
-    }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -809,7 +795,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Read a document by `documentId`, with its `body` and current `version`. A binary " +
       "document has an empty body and a `file` description; read its bytes with " +
       "context_read_file_part.",
-    inputSchema: schemaOf({ spaceId: { type: "string" }, documentId: { type: "string" } }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -841,7 +826,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     id: "context_get_document_by_path",
     description:
       "Read a document by its relative `path` in a space, with its `body` and `version`.",
-    inputSchema: schemaOf({ spaceId: { type: "string" }, path: { type: "string" } }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -884,14 +868,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "`version`; continue from both together, never the submitted body. `merge: strict` " +
       "fails with HTTP 409 and `currentVersion` unless `expectedVersion` is current. File " +
       "replacements are always strict. Do not retry an uncertain write; reread first.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      documentId: { type: "string" },
-      expectedVersion: { type: "string" },
-      merge: { type: "string" },
-      body: { type: "string" },
-      fileId: { type: "string" },
-    }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -976,11 +952,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Delete a document, provided `expectedVersion` is still its current version (HTTP 409 " +
       "with `currentVersion` otherwise). Returns the retired document's metadata. " +
       "Destructive; confirm before calling.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      documentId: { type: "string" },
-      expectedVersion: { type: "string" },
-    }),
     annotations: destructive,
     effect: WRITE,
     replay: "no_retry",
@@ -1020,12 +991,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Returns `{ fileId, partSizeBytes, partCount, expiresAt }`. Upload every part with " +
       "context_upload_file_part, then commit the file with context_create_document or " +
       "context_update_document and `fileId` before `expiresAt`.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      contentType: { type: "string" },
-      sizeBytes: { type: "number" },
-      sha256: { type: "string" },
-    }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -1076,12 +1041,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Upload part `partIndex` of a pending file as canonical base64 in `contentBase64` " +
       "(1 byte to 3 MiB decoded). Every part is exactly `partSizeBytes` except the last. " +
       "Resending a part replaces it. Returns `{ ok: true, partIndex, sizeBytes }`.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      fileId: { type: "string" },
-      partIndex: { type: "number" },
-      contentBase64: { type: "string" },
-    }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -1145,11 +1104,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Read part `partIndex` of a committed file. Returns the exact part bytes as media; " +
       "concatenate parts in order to reconstruct the file. A part that contains a " +
       "protected value is refused.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      fileId: { type: "string" },
-      partIndex: { type: "number" },
-    }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -1188,7 +1142,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     description:
       "Cancel a pending upload so it stops counting against the space's quota. Returns " +
       "{ ok: true }. Destructive; confirm before calling.",
-    inputSchema: schemaOf({ spaceId: { type: "string" }, fileId: { type: "string" } }),
     annotations: destructive,
     effect: WRITE,
     replay: "no_retry",
@@ -1223,11 +1176,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "Register a stored session record under `sessionId`, optionally as a child of " +
       "`parentSessionId`; repeating an identical registration confirms it. Stored sessions " +
       "hold records only: nothing runs, unlike local session_* or hosted remote sessions.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      sessionId: { type: "string" },
-      parentSessionId: { type: "string" },
-    }),
     annotations: idempotentWrite,
     effect: WRITE,
     replay: "no_retry",
@@ -1263,7 +1211,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
     id: "context_get_session",
     description:
       "Read a stored session record: its parent, owner, and `lastSequence` (a decimal string).",
-    inputSchema: schemaOf({ spaceId: { type: "string" }, sessionId: { type: "string" } }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -1299,12 +1246,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "List stored session records in a space, as `{ items, nextCursor? }`. " +
       "`parentSessionId` filters to the children of one session, or `root` to sessions " +
       "without a parent. One call returns one page.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      limit: { type: "number" },
-      cursor: { type: "string" },
-      parentSessionId: { type: "string" },
-    }),
     annotations: readOnly,
     effect: READ,
     replay: "safe_read",
@@ -1351,12 +1292,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
       "`lastSequence` + 1). `contentJsonl` holds 1-100 JSON objects, one per line, each line " +
       "ending in a newline, at most 64 KiB per record and 256 KiB in total. Resending an " +
       "identical batch is a no-op; a gap or overlap fails with HTTP 409 and `currentSequence`.",
-    inputSchema: schemaOf({
-      spaceId: { type: "string" },
-      sessionId: { type: "string" },
-      startSequence: { type: "string" },
-      contentJsonl: { type: "string" },
-    }),
     annotations: writeAnnotations,
     effect: WRITE,
     replay: "no_retry",
@@ -1412,13 +1347,6 @@ export const contextDefinitions = (ctx: OperationContext): ReadonlyArray<BindOpe
         "records (1-100) and `maxBytes` bytes (1-262144). Returns `{ contentJsonl, " +
         "lastSequence, nextCursor, hasMore }`; pass `nextCursor` as the next `afterSequence`. " +
         "One call reads one page.",
-      inputSchema: schemaOf({
-        spaceId: { type: "string" },
-        sessionId: { type: "string" },
-        afterSequence: { type: "string" },
-        limit: { type: "number" },
-        maxBytes: { type: "number" },
-      }),
       annotations: readOnly,
       effect: READ,
       replay: "safe_read",

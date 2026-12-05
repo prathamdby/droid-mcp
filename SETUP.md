@@ -36,7 +36,7 @@ Start with `--no-daemon` for local turns only. If daemon operations are needed, 
 
 For discovery and reads without mutations, use `--read-only` or set `DROID_MCP_READ_ONLY=true`. The environment variable also accepts `false`, `1`, or `0`; other nonblank values stop startup with exit code 2. Check `server_info.readOnly` after connecting. Daemon loads, queued messages, and automation runs are hidden unless the operator explicitly allows unverified daemon authority. Read-only mode still blocks those operations.
 
-Use canonical absolute workspace paths for `session_create`, `session_run`, and daemon filesystem inputs. A relative daemon file name needs an explicit admitted `cwd`. An isolated session checkout becomes persistent only after successful initialization and adoption; failed initialization rolls back the checkout and any branch it created. A failed ephemeral checkout cleanup is reported by `session_close`.
+Use canonical absolute workspace paths for `session_create`, `session_run`, and daemon filesystem inputs. A relative daemon file name needs an explicit admitted `cwd`. An isolated session checkout becomes persistent only after successful initialization and adoption; failed initialization attempts to remove the checkout and any branch it created, and reports incomplete cleanup. A failed ephemeral checkout cleanup is reported by `session_close`.
 
 Daemon file and terminal tools that would otherwise use a session's working directory require an explicit `cwd`. Session-based daemon Git commit, push, and PR creation are omitted because their wire requests cannot name the repository.
 

@@ -163,6 +163,7 @@ const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confir
   ["daemon.archive_session", "destructive"],
   ["daemon.cleanup_worktree", "destructive"],
   ["daemon.clear_mcp_auth", "destructive"],
+  ["daemon.checkout_git_branch", "shared_impact"],
   ["daemon.create_automation", "shared_impact"],
   ["daemon.create_cron", "shared_impact"],
   ["daemon.delete_automation", "destructive"],
@@ -181,6 +182,7 @@ const CONFIRMATION_METHODS = new Map<string, NonNullable<MethodSemantics["confir
   ["daemon.resume_automation", "spending"],
   ["daemon.resume_session_crons", "spending"],
   ["daemon.run_automation", "spending"],
+  ["daemon.save_worktree_setup_profile", "shared_impact"],
   ["daemon.set_plugin_enabled", "shared_impact"],
   ["daemon.sf.create_workstream", "shared_impact"],
   ["daemon.sf.delete_workstream", "destructive"],
@@ -423,18 +425,42 @@ const NEEDS_CWD: ReadonlySet<string> = new Set([
   "daemon.write_workspace_file_content",
 ])
 
+const hostPathField = (name: string): boolean =>
+  PATH_FIELDS.has(name) || PATH_ARRAYS.has(name) || DIRECTORY_NAMES.has(name) || name === "path"
+
+export const requiresHostWorkspace = (method: string, schema: Schema.Json): boolean => {
+  if (NEEDS_CWD.has(method) || (method.startsWith("daemon.") && method.endsWith("_terminal")))
+    return true
+
+  if (method === "daemon.write_terminal_data" || method === "daemon.list_terminals") return true
+
+  const visit = (value: Schema.Json): boolean => {
+    if (Array.isArray(value)) return value.some(visit)
+
+    if (!isRecord(value)) return false
+
+    const properties = value["properties"]
+
+    if (isRecord(properties) && Object.keys(properties).some(hostPathField)) return true
+
+    return Object.values(value).some(visit)
+  }
+
+  return visit(schema)
+}
+
 export const admitPaths = (
   workspaces: WorkspacesApi,
   method: string,
   input: Readonly<Record<string, Schema.Json>>,
-): Effect.Effect<void, InvalidInput> => {
+): Effect.Effect<Readonly<Record<string, Schema.Json>>, InvalidInput> => {
   const cwd = input["cwd"]
 
   if (NEEDS_CWD.has(method) && !isString(cwd)) {
     return Effect.fail(new InvalidInput({ message: "provide cwd inside a workspace root" }))
   }
 
-  const check = (name: string, path: string): Effect.Effect<void, InvalidInput> => {
+  const check = (name: string, path: string): Effect.Effect<string, InvalidInput> => {
     const failure = () =>
       new InvalidInput({ message: name + " must name a canonical path inside a workspace root" })
 
@@ -450,18 +476,16 @@ export const admitPaths = (
 
     return workspaces
       .admit(absolute, { canonical: true, allowMissing: name !== "cwd" })
-      .pipe(Effect.asVoid, Effect.mapError(failure))
+      .pipe(Effect.mapError(failure))
   }
 
-  const visit = (value: Schema.Json): Effect.Effect<void, InvalidInput> =>
+  const visit = (value: Schema.Json): Effect.Effect<Schema.Json, InvalidInput> =>
     Effect.gen(function* () {
       if (Array.isArray(value)) {
-        for (const member of value) yield* visit(member)
-
-        return
+        return yield* Effect.forEach(value, visit)
       }
 
-      if (!isRecord(value)) return
+      if (!isRecord(value)) return value
 
       if (
         method === "daemon.resolve_pull_request_statuses" &&
@@ -471,7 +495,11 @@ export const admitPaths = (
         return yield* new InvalidInput({ message: "provide cwd for each branch workspace root" })
       }
 
+      const entries: Array<readonly [string, Schema.Json]> = []
+
       for (const [name, member] of Object.entries(value)) {
+        let canonical = member
+
         if (isString(member)) {
           if (
             DIRECTORY_NAMES.has(name) &&
@@ -487,17 +515,45 @@ export const admitPaths = (
               })
             }
           } else if (PATH_FIELDS.has(name) || name === "path") {
-            yield* check(name, member)
+            canonical = yield* check(name, member)
           }
         } else if (PATH_ARRAYS.has(name) && Array.isArray(member)) {
-          for (const path of member) if (isString(path)) yield* check(name, path)
+          canonical = yield* Effect.forEach(member, (path) =>
+            isString(path) ? check(name, path) : Effect.succeed(path),
+          )
         } else if (name !== "env" && name !== "configuration" && name !== "schema") {
-          yield* visit(member)
+          canonical = yield* visit(member)
         }
+
+        entries.push([name, canonical])
       }
+
+      return Object.fromEntries(entries)
     })
 
-  return visit(input)
+  return Effect.gen(function* () {
+    const result = yield* visit(input)
+
+    if (!isRecord(result))
+      return yield* new InvalidInput({ message: "expected workspace arguments" })
+
+    const repository = result["cwd"]
+
+    if (method === "daemon.checkout_git_branch" && isString(repository)) {
+      const cwd = yield* workspaces.admitRepository(repository).pipe(
+        Effect.mapError(
+          () =>
+            new InvalidInput({
+              message: "Git worktree and metadata must be inside a workspace root",
+            }),
+        ),
+      )
+
+      return Object.fromEntries([...Object.entries(result), ["cwd", cwd]])
+    }
+
+    return result
+  })
 }
 
 const SECRET_FIELDS: ReadonlySet<string> = new Set([

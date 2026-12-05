@@ -178,6 +178,7 @@ export interface DaemonLinkOptions {
 // ---------------------------------------------------------------------------
 
 export interface DaemonLinkService {
+  readonly sharesHostFilesystem: boolean
   readonly exchange: <I, O>(
     binding: Binding<I, O>,
     args: I,
@@ -906,6 +907,13 @@ export const daemonLinkLayer = (
           return yield* Effect.die(new Error("unreachable attempt state"))
         })
 
-      return { exchange, probeExisting, health }
+      const host = endpoint.host?.toLowerCase()
+
+      const sharesHostFilesystem =
+        endpoint.socketPath !== undefined ||
+        host === undefined ||
+        ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)
+
+      return { exchange, probeExisting, health, sharesHostFilesystem }
     }),
   )

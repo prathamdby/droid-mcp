@@ -784,6 +784,50 @@ describe("fail-closed unverifiable authority", () => {
 })
 
 describe("daemon workspace admission and submitted secrets", () => {
+  it("previews and confirms a branch checkout and setup-profile save", async () => {
+    const daemon = await fakeDaemon(({ method }): ScriptedReply | undefined => {
+      if (method === "daemon.checkout_git_branch")
+        return { result: { status: "checked_out", currentBranch: "fixture" } }
+
+      if (method === "daemon.save_worktree_setup_profile") return { result: {} }
+
+      return undefined
+    })
+
+    const harness = await makeHarness(daemon)
+
+    const operands: ReadonlyArray<readonly [string, Record<string, Schema.Json>, Schema.Json]> = [
+      [
+        "daemon_checkout_git_branch",
+        { cwd: process.cwd() + "/.", branch: "fixture" },
+        { branch: "fixture", cwd: process.cwd() },
+      ],
+      [
+        "daemon_save_worktree_setup_profile",
+        { cwd: process.cwd(), name: "fixture", script: "fixture text" },
+        { name: "fixture" },
+      ],
+    ]
+
+    for (const [id, args, fields] of operands) {
+      const before = daemon.requests.length
+
+      const preview = jsonOf(await invoke(harness, id, args))
+
+      const token = Schema.decodeUnknownSync(Schema.Struct({ confirmToken: Schema.String }))(
+        preview,
+      ).confirmToken
+
+      expect(preview).toMatchObject({ preview: true, target: { fields } })
+      expect(daemon.requests).toHaveLength(before)
+      expect(Exit.isSuccess(await invoke(harness, id, { ...args, confirmToken: token }))).toBe(true)
+    }
+
+    expect(requestsFor(daemon, "daemon.checkout_git_branch")[0]?.params).toMatchObject({
+      cwd: process.cwd(),
+    })
+  })
+
   it("does not dispatch a filesystem read when the peer would choose the cwd", async () => {
     const daemon = await fakeDaemon()
     const harness = await makeHarness(daemon)
