@@ -73,7 +73,7 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
     "context-headers",
     spec(
       0,
-      "how operator-supplied Context header names and values are validated, normalized and reserved before transport binding",
+      "how operator-supplied HTTP header names and values are validated, normalized and reserved before outbound request use",
       [],
     ),
   ],
@@ -171,6 +171,7 @@ const MODULE_SPECS: ReadonlyArray<readonly [string, ModuleSpec]> = [
       "which hosted operations exist at the configured origin and how their REST shapes are bound",
       [
         "capabilities",
+        "context-headers",
         "authority",
         "caller",
         "disclosure",

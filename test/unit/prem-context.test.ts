@@ -329,6 +329,7 @@ describe("prem-context", () => {
       const invalidHeaders: ReadonlyArray<Readonly<Record<string, string>>> = [
         { "bad name": secret },
         { "x-tenant": secret + "\r\nX-Evil: 1" },
+        { "x-tenant": secret + "\nline" },
         { "X-Tenant": secret, "x-tenant": secret },
         Object.fromEntries([["__proto__", secret]]),
       ]

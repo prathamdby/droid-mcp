@@ -1,4 +1,5 @@
-import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -9,7 +10,7 @@ import { Authority, authorityLayer, Evidence } from "../../src/authority/index.t
 import type { AutonomyLevel, Grant } from "../../src/authority/index.ts"
 import { Callers, callersLayer, trustedEvidence } from "../../src/caller/index.ts"
 import type { Caller } from "../../src/caller/index.ts"
-import { Custody, custodyLayer } from "../../src/custody/index.ts"
+import { Custody, custodyLayer, DrainFailed } from "../../src/custody/index.ts"
 import { disclosureLayer } from "../../src/disclosure/index.ts"
 import { dialectLayer } from "../../src/factory-dialect/index.ts"
 import { localExecLayer } from "../../src/local-exec/index.ts"
@@ -266,6 +267,66 @@ describe("local open", () => {
     )
 
     expect(alive).toBe(false)
+  })
+
+  it("reports a failed checkout cleanup from explicit release", async () => {
+    const repo = join(sandbox, "repo")
+
+    mkdirSync(repo)
+
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" })
+
+    git("init", "-b", "main")
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "initial",
+    )
+
+    const services = makeServices()
+    const caller = admitCaller(services, "release-failure")
+    const grant = grantFor(services, caller, "high")
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const lease = yield* services.placement.open(
+            caller,
+            RunIntent.Local({
+              workspace: {
+                kind: "ephemeral",
+                repoPath: repo,
+                worktreeDir: join(sandbox, "checkouts"),
+              },
+              settings: { autonomyLevel: "high" },
+            }),
+            grant,
+            [],
+          )
+
+          const checkout = lease.workspace?.acquiredPath
+
+          if (checkout === undefined) throw new Error("expected an isolated checkout")
+
+          git("worktree", "lock", checkout)
+
+          try {
+            const failure = yield* captureFailure(lease.release())
+
+            expect(failure).toBeInstanceOf(DrainFailed)
+            expect(failure.reason).toBe("worktree_cleanup_failed")
+            expect(existsSync(checkout)).toBe(true)
+          } finally {
+            git("worktree", "unlock", checkout)
+          }
+        }),
+      ),
+    )
   })
 
   it("fails with OpenFailed when initialization never answers", async () => {

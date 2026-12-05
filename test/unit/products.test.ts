@@ -22,9 +22,11 @@ import {
   embedded,
   httpServer,
   parseCliArgs,
+  runCli,
   stdioServer,
 } from "../../src/products/index.ts"
 import type { EmbeddedResult, HttpServerHandle } from "../../src/products/index.ts"
+import { httpServer as startHttpCarrier } from "../../src/products/private/http.ts"
 import { startFakeContextApi } from "../support/fake-context-api.ts"
 import { startFakeDaemon, startFakeTcpDaemon } from "../support/fake-daemon.ts"
 import type {
@@ -216,6 +218,15 @@ const httpClient = (
 }
 
 describe("parseCliArgs", () => {
+  it.each(["0.0.0.0", "::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"])(
+    "rejects wildcard HTTP bind host %s",
+    (host) => {
+      expect(() => parseCliArgs(["--http", "--host", host], {})).toThrow(
+        "must name a specific IP address or hostname",
+      )
+    },
+  )
+
   it("accepts only explicit read-only booleans and a presence-only flag", () => {
     for (const value of ["true", "TRUE", "1"]) {
       expect(parseCliArgs([], { DROID_MCP_READ_ONLY: value }).readOnly).toBe(true)
@@ -578,7 +589,7 @@ describe("embedded", () => {
       await runtime.close()
     }
   })
-  it("rejects relative and aliased cwd on session_create and session_run", async () => {
+  it("rejects relative, aliased, and NUL cwd on session_create and session_run", async () => {
     const alias = join(sandbox, "alias")
 
     symlinkSync(sandbox, alias)
@@ -595,7 +606,7 @@ describe("embedded", () => {
         const args: Readonly<Record<string, Schema.Json>> =
           operation === "session_run" ? { prompt: "test" } : {}
 
-        for (const cwd of [".", alias]) {
+        for (const cwd of [".", alias, sandbox + "/fixture\0path"]) {
           const outcome = await runtime.invoke(operation, { ...args, cwd, autonomyLevel: "off" })
 
           expect(outcome).toMatchObject({ ok: false, code: "invalid_arguments" })
@@ -1116,6 +1127,27 @@ describe("stdioServer", () => {
 })
 
 describe("httpServer", () => {
+  it("rejects wildcard hosts before starting a listener", async () => {
+    await expect(httpServer({ host: "0.0.0.0", authTokens: TOKENS })).rejects.toThrow(
+      "must name a specific IP address or hostname",
+    )
+    await expect(httpServer({ host: "::", authTokens: TOKENS })).rejects.toThrow(
+      "must name a specific IP address or hostname",
+    )
+  })
+
+  it("rejects an unspecified bind address returned by DNS", async () => {
+    const resolve = async (host: string) => {
+      expect(host).toBe("fixture.invalid")
+
+      return { address: "0.0.0.0" }
+    }
+
+    await expect(
+      startHttpCarrier({ host: "fixture.invalid", authTokens: TOKENS }, resolve),
+    ).rejects.toThrow("must name a specific IP address or hostname")
+  })
+
   it.each(["full", "compact"] as const)(
     "annotates every %s tool using the active policy",
     async (profile) => {
@@ -2116,8 +2148,31 @@ describe("httpServer", () => {
 })
 
 describe("doctor", () => {
+  it("probes an HTTP listener on an explicit IPv6 address through the CLI", async () => {
+    const server = await httpServer({ host: "::1", authTokens: [ALICE], includeDaemon: false })
+    const output = new PassThrough()
+
+    try {
+      const status = await runCli(
+        ["doctor", "--http", "--host", "[::1]", "--port", String(server.port)],
+        { DROID_MCP_KEYS: ALICE },
+        { output },
+      )
+
+      expect(status).toBe(0)
+      expect(String(output.read())).toContain('"status":200')
+    } finally {
+      output.destroy()
+      await server.close()
+    }
+  })
+
   it("reports a running HTTP listener's status and becomes unreachable after shutdown", async () => {
-    const server = await httpServer({ authTokens: [ALICE], includeDaemon: false })
+    const server = await httpServer({
+      host: "localhost",
+      authTokens: [ALICE],
+      includeDaemon: false,
+    })
 
     const options = {
       transport: "http",

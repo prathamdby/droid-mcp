@@ -130,9 +130,6 @@ const urlFor = (
   return resolved.origin === origin ? resolved.href : undefined
 }
 
-/** Static installation headers may never override transport credentials or content negotiation. */
-const RESERVED_HEADERS = new Set(["authorization", "content-type", "accept"])
-
 /** Mutable wire headers for one request, built only inside this module. */
 interface RequestHeaders {
   [name: string]: string
@@ -160,11 +157,9 @@ export const scrubText = (text: string, secrets: ReadonlyArray<string>, marker: 
 
 /** Builds the transport for one validated origin; the origin is fixed at construction. */
 export const buildTransport = (origin: string, options: TransportOptions): HostedTransport => {
-  const staticHeaders: Record<string, string> = {}
-
-  for (const [name, value] of Object.entries(options.headers ?? {})) {
-    if (!RESERVED_HEADERS.has(name.toLowerCase())) staticHeaders[name.toLowerCase()] = value.trim()
-  }
+  const staticHeaders = Object.fromEntries(
+    Object.entries(options.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
+  )
 
   return {
     send: (request, maxBytes) =>

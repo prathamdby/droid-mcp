@@ -24,6 +24,7 @@ import { Authority } from "../authority/index.ts"
 import { Callers } from "../caller/index.ts"
 import { Capabilities } from "../capabilities/index.ts"
 import type { BoundOperation } from "../capabilities/index.ts"
+import { validateContextHeaders } from "../context-headers/index.ts"
 import { Custody } from "../custody/index.ts"
 import { Disclosure } from "../disclosure/index.ts"
 import { parseFactoryOrigin } from "../factory-dialect/index.ts"
@@ -204,11 +205,20 @@ export const hostedOperationsLayer: Layer.Layer<
         const origin = yield* validateOrigin(site.origin)
         yield* validateScopes(site.delegatedScopes)
 
+        const validation = validateContextHeaders(site.headers ?? {}, { reserved: "ignore" })
+
+        if (!validation.ok) {
+          return yield* invalid(
+            "the hosted installation has invalid static headers",
+            validation.problem.reason,
+          )
+        }
+
         const base: OperationContext = {
           origin,
           disclosure,
           timeoutMs: site.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          headers: site.headers,
+          headers: validation.headers,
           credential: site.credential,
           fetch: site.fetch,
           sensitiveValues: [],

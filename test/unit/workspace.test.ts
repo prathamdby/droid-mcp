@@ -123,6 +123,22 @@ afterEach(() => {
 })
 
 describe("permitted roots", () => {
+  it("admits missing descendants only with allowMissing and normalizes dotted paths", async () => {
+    const missing = join(sandbox, "new-parent", "new-checkout")
+
+    await expect(
+      Effect.runPromise(workspaces.admit(missing, { allowMissing: true })),
+    ).resolves.toBe(missing)
+    await expect(Effect.runPromise(workspaces.admit(missing))).rejects.toBeInstanceOf(RootDenied)
+    await expect(
+      Effect.runPromise(workspaces.admit("relative", { canonical: true })),
+    ).rejects.toBeInstanceOf(RootDenied)
+    await expect(
+      Effect.runPromise(workspaces.admit(sandbox + "/.", { canonical: true })),
+    ).resolves.toBe(sandbox)
+    expect(existsSync(missing)).toBe(false)
+  })
+
   it("an empty root list denies every acquisition", async () => {
     await provision([])
     mkdirSync(join(sandbox, "present"))
@@ -712,6 +728,17 @@ describe("acquisition identity", () => {
       )
 
       expect(failure).toBeInstanceOf(CheckoutFailed)
+    }
+
+    for (const newBranch of ["", "-fixture", "refs/heads/fixture", "a".repeat(129)]) {
+      const failure = await runScoped(
+        captureFailure(
+          workspaces.acquire(caller, { kind: "ephemeral", repoPath: repo, newBranch }),
+        ),
+      )
+
+      expect(failure).toBeInstanceOf(CheckoutFailed)
+      expect(failure).toMatchObject({ message: "newBranch must name a branch" })
     }
 
     expect(gitIn(repo, ["branch", "--list", "never-created"])).toBe("")

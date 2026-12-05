@@ -20,8 +20,10 @@
  * state, guidance and authority all live in the caller-scoped pipeline
  * below; this file owns the carrier and nothing else.
  */
+import { lookup } from "node:dns/promises"
 import { createServer } from "node:http"
 import type { IncomingMessage, Server, ServerResponse } from "node:http"
+import { isIP } from "node:net"
 
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -32,6 +34,7 @@ import { createBearerVerifier } from "../../caller/index.ts"
 import type { Caller } from "../../caller/index.ts"
 import type { McpEndpoint, PeerAbilities } from "../../mcp/index.ts"
 import { assemblePipeline } from "./assembly.ts"
+import { formatHttpHost, httpHostError, parseHttpHost } from "./parse.ts"
 import { buildMcp, receiveRpc } from "./rpc.ts"
 import type { HttpOptions, HttpServerHandle } from "./types.ts"
 
@@ -86,7 +89,14 @@ const readBody = (request: IncomingMessage, limit: number): Promise<string | und
  * Starts the HTTP server product. Requires at least one bearer key; an
  * unauthenticated listener is never a product this host serves.
  */
-export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle> => {
+export const httpServer = async (
+  options: HttpOptions,
+  resolve: (host: string) => Promise<{ readonly address: string }> = lookup,
+): Promise<HttpServerHandle> => {
+  const host = parseHttpHost(options.host ?? "127.0.0.1")
+
+  if (host === undefined) throw new Error(httpHostError)
+
   if (options.authTokens.some((key) => /\s/.test(key))) {
     throw new Error("httpServer requires bearer keys without whitespace")
   }
@@ -96,6 +106,11 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
   if (verifier.size === 0) {
     throw new Error("httpServer requires at least one bearer key")
   }
+
+  // Resolve once so a configured name cannot bind an unspecified address.
+  const bindAddress = isIP(host) === 0 ? (await resolve(host)).address : host
+
+  if (parseHttpHost(bindAddress) === undefined) throw new Error(httpHostError)
 
   const assembly = await assemblePipeline(options, options.authTokens)
 
@@ -216,14 +231,13 @@ export const httpServer = async (options: HttpOptions): Promise<HttpServerHandle
       })
     })
 
-    const host = options.host ?? "127.0.0.1"
     const requestedPort = options.port ?? 0
 
-    const addressHost = host.includes(":") ? "[" + host + "]" : host
+    const addressHost = formatHttpHost(host)
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject)
-      server.listen(requestedPort, host, () => {
+      server.listen(requestedPort, bindAddress, () => {
         server.off("error", reject)
         resolve()
       })

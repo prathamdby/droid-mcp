@@ -227,6 +227,28 @@ const parseOrigin = (setting: string, raw: string | undefined): string | undefin
   return origin
 }
 
+export const httpHostError = "HTTP --host must name a specific IP address or hostname"
+
+export const formatHttpHost = (host: string): string =>
+  host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host
+
+/** A concrete authority is required for the listener's Host check. */
+export const parseHttpHost = (host: string): string | undefined => {
+  const parsed = parseBareEndpoint("http://" + formatHttpHost(host))
+  const hostname = parsed?.url.hostname
+
+  if (
+    hostname === undefined ||
+    parsed?.port !== undefined ||
+    host.includes("/") ||
+    ["*", "0.0.0.0", "[::]", "[::ffff:0:0]"].includes(hostname)
+  ) {
+    return undefined
+  }
+
+  return hostname.startsWith("[") ? hostname.slice(1, -1) : hostname
+}
+
 /** The owned-daemon command line, mirroring the documented spawn default. */
 const daemonSpawnArgs = (socketPath: string, parentPid: number): ReadonlyArray<string> => [
   "daemon",
@@ -374,7 +396,11 @@ export const parseCliArgs = (argv: ReadonlyArray<string>, env: CliEnv): CliConfi
   const envTokens = splitTokens(env["DROID_MCP_KEYS"])
   const tokens = authTokens.length > 0 ? authTokens : envTokens
 
-  const host = values.get("--host") ?? env["DROID_MCP_HOST"] ?? "127.0.0.1"
+  const rawHost = values.get("--host") ?? env["DROID_MCP_HOST"] ?? "127.0.0.1"
+  const host = booleans.has("--http") ? parseHttpHost(rawHost) : rawHost
+
+  if (host === undefined) throw error(httpHostError)
+
   const portRaw = values.get("--port") ?? env["DROID_MCP_PORT"]
   const droidPath = values.get("--droid-path") ?? env["DROID_MCP_DROID_PATH"] ?? "droid"
   const daemonUrl = nonEmpty(values.get("--daemon-url") ?? env["DROID_MCP_DAEMON_URL"])
@@ -511,7 +537,7 @@ export const runCli = async (
       config.transport === "http"
         ? await doctor({
             transport: "http",
-            url: "http://" + config.host + ":" + String(config.port) + "/mcp",
+            url: "http://" + formatHttpHost(config.host) + ":" + String(config.port) + "/mcp",
             bearerToken: config.authTokens[0],
           })
         : await doctor({

@@ -38,7 +38,7 @@ import * as Stream from "effect/Stream"
 import { Authority, autonomyWithinCap } from "../authority/index.ts"
 import type { Grant } from "../authority/index.ts"
 import type { Caller } from "../caller/index.ts"
-import type { Lifetime } from "../custody/index.ts"
+import type { DrainFailed, Lifetime } from "../custody/index.ts"
 import type { DaemonFacet } from "../daemon-operations/index.ts"
 import type { RemoteFacet } from "../hosted-factory/index.ts"
 import { LocalExec, LocalNotice } from "../local-exec/index.ts"
@@ -269,7 +269,7 @@ export interface ProviderHandle {
     grant: Grant,
   ) => Effect.Effect<PlacementForkOutcome, PlacementRejected | PlacementSubmissionUncertain>
   readonly adopt: (lifetime: Lifetime) => Effect.Effect<void, PlacementPeerLost>
-  readonly release: () => Effect.Effect<void>
+  readonly release: () => Effect.Effect<void, DrainFailed>
 }
 
 /**
@@ -371,7 +371,7 @@ export interface PlacementLeaseOperations {
 
   readonly adopt: (lifetime: Lifetime) => Effect.Effect<void, PlacementPeerLost>
 
-  readonly release: () => Effect.Effect<void>
+  readonly release: () => Effect.Effect<void, DrainFailed>
 }
 
 /**
@@ -889,10 +889,7 @@ export const placementLayer = (
                   )
               }),
             release: () =>
-              Effect.gen(function* () {
-                yield* Effect.orElseSucceed(localExec.release(localLease), () => undefined)
-                yield* Effect.orElseSucceed(workspaces.release(workspaceLease), () => undefined)
-              }),
+              Effect.andThen(localExec.release(localLease), workspaces.release(workspaceLease)),
           }
 
           return { handle, workspaceView }
@@ -966,11 +963,14 @@ export const placementLayer = (
           const missing = required.filter((facet) => !resolved.handle.facets.includes(facet))
 
           if (missing.length > 0) {
-            yield* resolved.handle.release()
+            const cleanup = yield* Effect.match(resolved.handle.release(), {
+              onFailure: (failure) => "; cleanup incomplete: " + failure.message,
+              onSuccess: () => "",
+            })
 
             return yield* Effect.fail(
               new NoEligibleProvider({
-                message: "no provider can satisfy every required facet",
+                message: "no provider can satisfy every required facet" + cleanup,
                 reason: "unmet_required_facets",
                 missingFacets: [...missing],
               }),

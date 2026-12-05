@@ -1546,11 +1546,18 @@ describe("hosted disclosure before representation changes", () => {
     const extra = "synthetic-hosted-credential"
 
     const site = installation(api, {
-      headers: { "x-test": " " + extra + " " },
+      headers: {
+        "X-Test": " " + extra + " ",
+        Authorization: "unused",
+        Cookie: "unused",
+        Host: "unused",
+      },
       credential: () => Effect.succeed(" " + CREDENTIAL + " "),
       fetch: async (_url, request) => {
         expect(request.headers["authorization"]).toBe("Bearer " + CREDENTIAL)
         expect(request.headers["x-test"]).toBe(extra)
+        expect(request.headers).not.toHaveProperty("cookie")
+        expect(request.headers).not.toHaveProperty("host")
 
         return Response.json({ echo: CREDENTIAL + " " + extra })
       },
@@ -1563,6 +1570,38 @@ describe("hosted disclosure before representation changes", () => {
 
     expect(jsonOf(expectSuccess(result))).toMatchObject({ echo: "[REDACTED] [REDACTED]" })
   })
+
+  const invalidHeaders: ReadonlyArray<{
+    readonly headers: Readonly<Record<string, string>>
+    readonly reason: string
+  }> = [
+    { headers: { "x-test": "fixture\nvalue" }, reason: "invalid-value" },
+    { headers: { "X-Test": "fixture", "x-test": "different" }, reason: "duplicate-name" },
+  ]
+
+  it.each(invalidHeaders)(
+    "refuses $reason before binding hosted operations",
+    async ({ headers, reason }) => {
+      const services = makeServices()
+      const calls: string[] = []
+
+      const site = installation(api, {
+        headers,
+        fetch: async (url) => {
+          calls.push(url)
+
+          return Response.json({})
+        },
+      })
+
+      const failure = expectFailure(await runEffect(bindCatalog(services, site)))
+
+      expect(failure).toBeInstanceOf(HostedUnavailable)
+      expect(failure).toHaveProperty("reason", reason)
+      expect(JSON.stringify(failure)).not.toMatch(/x-test|fixture/i)
+      expect(calls).toEqual([])
+    },
+  )
 
   it("refuses binary bytes carrying the request credential before base64 encoding", async () => {
     const services = makeServices()
