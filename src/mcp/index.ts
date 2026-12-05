@@ -34,7 +34,6 @@
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Filter from "effect/Filter"
 import * as Layer from "effect/Layer"
 import * as Match from "effect/Match"
 import * as Option from "effect/Option"
@@ -47,10 +46,16 @@ import { sameCaller } from "../caller/index.ts"
 import { decodeEmptyArguments } from "../capabilities/index.ts"
 import { CURRENT_GUIDE_EDITION, Guidance } from "../guidance/index.ts"
 import type { GuideText } from "../guidance/index.ts"
-import { Presented, Presentation, dispatchArgumentDecoder } from "../presentation/index.ts"
+import {
+  Presented,
+  Presentation,
+  compactDispatchRequired,
+  dispatchArgumentDecoder,
+} from "../presentation/index.ts"
 import type { View } from "../presentation/index.ts"
 import { Sessions } from "../sessions/index.ts"
-import type { SessionChange, SessionSummary } from "../sessions/index.ts"
+import { SessionChange } from "../sessions/index.ts"
+import type { SessionSummary } from "../sessions/index.ts"
 import {
   cursorOfPayload,
   elicitFor,
@@ -99,6 +104,7 @@ import {
   renderToolFailure,
   renderToolsList,
   renderToolSuccess,
+  renderToolResult,
   SESSIONS_URI,
   sessionUriOf,
 } from "./private/wire.ts"
@@ -130,6 +136,7 @@ export type {
 
 export interface McpEndpoint {
   readonly receive: (frame: McpFrame) => Effect.Effect<McpReply, InvalidFrame | EndpointClosed>
+  readonly isSubscribed: (uri: string) => boolean
   readonly notifications: () => Stream.Stream<McpNotification, EndpointClosed>
   readonly close: () => Effect.Effect<void>
 }
@@ -261,6 +268,9 @@ export const mcpLayer = (
            */
           const subscriptionsSupported = peer.supportsSubscriptions ?? false
 
+          const subscriptions = new Set<string>()
+          const isSubscribed = (uri: string) => !closed && subscriptions.has(uri)
+
           const closeSignal = yield* Deferred.make<void>()
 
           /**
@@ -323,11 +333,12 @@ export const mcpLayer = (
               }
             })
 
-          const sessionNotFound = (id: FrameId, uri: string, sessionId: string): McpReply => ({
-            kind: "result",
-            id,
-            result: jsonContent({ uri, error: "session_not_found", sessionId }, uri),
-          })
+          const sessionNotFound = (id: FrameId): McpReply =>
+            failureReply(
+              id,
+              "session_not_found",
+              "session is unavailable; use resources/list or session_list",
+            )
 
           const readSessionsList = (id: FrameId): Effect.Effect<McpReply> =>
             Effect.gen(function* () {
@@ -355,13 +366,13 @@ export const mcpLayer = (
 
               if (Result.isFailure(resolved)) {
                 // Foreign and missing sessions are deliberately identical.
-                return sessionNotFound(id, uri, sessionId)
+                return sessionNotFound(id)
               }
 
               const summary = yield* Effect.result(resolved.success.summary())
 
               if (Result.isFailure(summary)) {
-                return sessionNotFound(id, uri, sessionId)
+                return sessionNotFound(id)
               }
 
               return {
@@ -391,11 +402,7 @@ export const mcpLayer = (
               const resolved = yield* Effect.result(sessions.resolveId(caller, sessionId, "read"))
 
               if (Result.isFailure(resolved)) {
-                return {
-                  kind: "result" as const,
-                  id,
-                  result: jsonContent({ error: "session_not_found", sessionId }, uri),
-                }
+                return sessionNotFound(id)
               }
 
               const page = yield* Effect.result(resolved.success.observeAtOffset(cursor, 0))
@@ -753,7 +760,17 @@ export const mcpLayer = (
                   return renderToolFailure(id, report.failure.code, report.failure.message)
                 }
 
-                return renderToolSuccess(id, renderBatch(report.success))
+                const incomplete = report.success.steps.some(
+                  (step) =>
+                    step.presented !== undefined &&
+                    Presented.$is("CompletedUnpresentable")(step.presented),
+                )
+
+                return renderToolResult(
+                  id,
+                  renderBatch(report.success),
+                  report.success.failed > 0 || incomplete,
+                )
               })
             }
 
@@ -803,7 +820,7 @@ export const mcpLayer = (
 
             if (isMeta) {
               // Meta-tools are reachable only when the view advertises them
-              // (compact profile); a full view never lists them.
+              // including result recovery in the full profile.
               if (!view.advertisedNames.includes(name)) {
                 return Effect.succeed(
                   failureReply(id, "unknown_tool", "no operation named " + name),
@@ -813,7 +830,17 @@ export const mcpLayer = (
               return dispatchMetaTool(id, name, args)
             }
 
-            if (name === "skill_read") {
+            if (compactDispatchRequired(view, name)) {
+              return Effect.succeed(
+                failureReply(
+                  id,
+                  "unknown_operation",
+                  "invoke " + name.slice(0, 120) + " using tool_call",
+                ),
+              )
+            }
+
+            if (name === "skill_read" && view.advertisedNames.includes(name)) {
               return Effect.gen(function* () {
                 const valid = yield* Effect.result(decodeEmptyArguments(args))
 
@@ -835,7 +862,7 @@ export const mcpLayer = (
               })
             }
 
-            if (name === "session_stream") {
+            if (name === "session_stream" && view.advertisedNames.includes(name)) {
               return streamWithForms(id, args)
             }
 
@@ -926,7 +953,11 @@ export const mcpLayer = (
               const uri = stringField(params, "uri") ?? stringField(params, "name")
 
               if (uri !== SKILL_ROOT_URI) {
-                return failureReply(id, "skill_not_found", "no skill at that URI; use skills/list")
+                return failureReply(
+                  id,
+                  "skill_not_found",
+                  "no skill at that URI; use skill://droid/SKILL.md or skills/list",
+                )
               }
 
               const doc = yield* deliverRootDocument()
@@ -1026,7 +1057,7 @@ export const mcpLayer = (
             }
 
             if (method === "resources/subscribe" || method === "resources/unsubscribe") {
-              if (method === "resources/subscribe" && !subscriptionsSupported) {
+              if (!subscriptionsSupported) {
                 return Effect.succeed({
                   kind: "error" as const,
                   id,
@@ -1037,13 +1068,46 @@ export const mcpLayer = (
 
               const uri = stringField(params, "uri")
 
-              if (uri === undefined || parseResourceUri(uri).kind === "unknown") {
+              if (uri === undefined) {
                 return Effect.succeed(
-                  failureReply(id, "invalid_arguments", method + " needs a known resource uri"),
+                  failureReply(id, "invalid_arguments", method + " needs a session resource URI"),
                 )
               }
 
-              return Effect.succeed({ kind: "result" as const, id, result: {} })
+              const parsed = parseResourceUri(uri)
+
+              if (
+                parsed.kind !== "sessions-list" &&
+                (parsed.kind !== "session" || uri !== sessionUriOf(parsed.sessionId))
+              ) {
+                return Effect.succeed(
+                  failureReply(
+                    id,
+                    "invalid_arguments",
+                    "subscribe to droid://sessions or a session URI",
+                  ),
+                )
+              }
+
+              const subscribedUri = uri
+
+              return Effect.gen(function* () {
+                if (method === "resources/unsubscribe") {
+                  subscriptions.delete(subscribedUri)
+                } else {
+                  if (parsed.kind === "session") {
+                    const visible = yield* Effect.result(
+                      sessions.resolveId(caller, parsed.sessionId, "admin"),
+                    )
+
+                    if (Result.isFailure(visible)) return sessionNotFound(id)
+                  }
+
+                  subscriptions.add(subscribedUri)
+                }
+
+                return { kind: "result" as const, id, result: {} }
+              })
             }
 
             if (method === "prompts/list") {
@@ -1131,15 +1195,31 @@ export const mcpLayer = (
 
             return sessions.watchVisible(caller).pipe(
               Stream.catch(() => Stream.empty),
-              Stream.filterMap(
-                Filter.fromPredicateOption(
-                  (change: SessionChange): Option.Option<McpNotification> =>
-                    Option.some({
-                      method: "notifications/resources/updated",
-                      params: { uri: sessionUriOf(uriOfChange(change) ?? "") },
-                    }),
-                ),
-              ),
+              Stream.flatMap((change: SessionChange) => {
+                const id = uriOfChange(change)
+                const uris = id === undefined ? [SESSIONS_URI] : [SESSIONS_URI, sessionUriOf(id)]
+
+                const updates = Stream.fromIterable(
+                  uris.flatMap((uri) =>
+                    isSubscribed(uri)
+                      ? [
+                          {
+                            method: "notifications/resources/updated" as const,
+                            params: { uri },
+                          },
+                        ]
+                      : [],
+                  ),
+                )
+
+                if (id === undefined || !SessionChange.$is("Closed")(change)) return updates
+
+                const retire = Effect.sync(() => {
+                  subscriptions.delete(sessionUriOf(id))
+                })
+
+                return Stream.concat(updates, Stream.drain(Stream.fromEffect(retire)))
+              }),
               Stream.interruptWhen(Effect.asVoid(Deferred.await(closeSignal))),
               Stream.mapError(() => new EndpointClosed({ message: "endpoint is closed" })),
             )
@@ -1150,11 +1230,12 @@ export const mcpLayer = (
               if (closed) return Effect.void
 
               closed = true
+              subscriptions.clear()
 
               return Effect.asVoid(Deferred.complete(closeSignal, Effect.void))
             })
 
-          return { receive, notifications, close } satisfies McpEndpoint
+          return { receive, notifications, isSubscribed, close } satisfies McpEndpoint
         })
 
       return { bind }

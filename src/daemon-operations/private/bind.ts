@@ -111,7 +111,13 @@ const translateLinkFailure = (failure: LinkFailure): OperationFailure =>
             variant.code === -32601
               ? "daemon_method_unsupported"
               : "daemon_rejected_" + String(variant.code),
-          message: variant.message,
+          message:
+            variant.code === -32601
+              ? "daemon method " +
+                (variant.method ?? "unknown") +
+                " is unsupported in protocol " +
+                (variant.protocolVersion ?? "unknown")
+              : variant.message,
           detail: variant.detail,
         }),
     ),

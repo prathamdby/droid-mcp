@@ -515,7 +515,7 @@ export const buildSessionOperations = (
       "Answer an outstanding permission decision on a live session. Outcomes exceeding the server autonomy ceiling are refused.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodeRespondPermission,
     target: (input) => sessionTarget(input.sessionId),
     demand: (input): Demand => ({
@@ -550,7 +550,7 @@ export const buildSessionOperations = (
     description: "Answer an outstanding question decision on a live session.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodeAnswerQuestion,
     target: (input) => sessionTarget(input.sessionId),
     demand: (): Demand => ({
@@ -582,7 +582,7 @@ export const buildSessionOperations = (
     description: "Answer an outstanding option-picker decision on a live session.",
     effect: "write",
     replay: "no_retry",
-    annotations: WRITE_ANNOTATIONS,
+    annotations: { ...WRITE_ANNOTATIONS, openWorldHint: true },
     decode: decodePickOptions,
     target: (input) => sessionTarget(input.sessionId),
     demand: (): Demand => ({

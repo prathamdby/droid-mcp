@@ -997,7 +997,9 @@ describe("stdioServer", () => {
       result(await request("initialize"))
       toolValue(await call(request, "skill_read"))
 
-      const listed = toolValue(await call(request, "daemon_list_opened_sessions", {}))
+      const listed = toolValue(
+        await call(request, "tool_call", { name: "daemon_list_opened_sessions" }),
+      )
 
       expect(listed).toEqual({ sessions: [] })
       expect(daemon.requests.map(({ method }) => method)).toContain("daemon.list_opened_sessions")
@@ -1059,20 +1061,51 @@ describe("stdioServer", () => {
       result(await request("initialize"))
       toolValue(await call(request, "skill_read"))
 
+      const invalid = await request("resources/subscribe", {
+        uri: "droid://sessions/no-such-session",
+      })
+
+      expect(invalid.error?.data).toMatchObject({ code: "session_not_found" })
+      result(await request("resources/subscribe", { uri: "droid://sessions" }))
+
       const created = toolValue(
         await call(request, "session_create", { cwd: sandbox, autonomyLevel: "low" }),
       )
 
-      const sessionId = text(record(created).sessionId)
+      const uri = "droid://sessions/" + text(record(created).sessionId)
 
       if (notices.length === 0) notices.push(record(await next()))
 
-      const notice = notices[0]
+      expect(notices[0]).toEqual({
+        jsonrpc: "2.0",
+        method: "notifications/resources/updated",
+        params: { uri: "droid://sessions" },
+      })
 
-      if (notice === undefined) throw new Error("no notification frame arrived")
+      result(await request("resources/unsubscribe", { uri: "droid://sessions" }))
+      result(await request("resources/subscribe", { uri }))
+      notices.length = 0
 
-      expect(String(notice.method)).toBe("notifications/resources/updated")
-      expect(String(record(notice.params ?? {}).uri)).toContain(sessionId)
+      toolValue(
+        await call(request, "session_stream", {
+          sessionId: text(record(created).sessionId),
+          prompt: "hello",
+          waitMs: 2_000,
+        }),
+      )
+
+      if (notices.length === 0) notices.push(record(await next()))
+
+      expect(notices.every((notice) => record(notice.params ?? {}).uri === uri)).toBe(true)
+      result(await request("resources/unsubscribe", { uri }))
+      notices.length = 0
+
+      toolValue(
+        await call(request, "session_close", { sessionId: text(record(created).sessionId) }),
+      )
+      result(await request("ping"))
+
+      expect(notices).toEqual([])
     } finally {
       await server.close()
       lines.close()
@@ -1083,6 +1116,175 @@ describe("stdioServer", () => {
 })
 
 describe("httpServer", () => {
+  it.each(["full", "compact"] as const)(
+    "annotates every %s tool using the active policy",
+    async (profile) => {
+      const server = await httpServer({
+        ...localOptions(),
+        authTokens: TOKENS,
+        profile,
+        contextBaseUrl: "https://context.example.invalid",
+      })
+
+      try {
+        const request = httpClient(server, ALICE)
+
+        await request("initialize")
+
+        const inventory = records(record(result(await request("tools/list"))).tools)
+        const byName = new Map(inventory.map((tool) => [text(tool.name), record(tool.annotations)]))
+
+        for (const annotations of byName.values()) {
+          expect(annotations).toMatchObject({
+            readOnlyHint: expect.any(Boolean),
+            destructiveHint: expect.any(Boolean),
+            idempotentHint: expect.any(Boolean),
+            openWorldHint: expect.any(Boolean),
+          })
+        }
+
+        const pure = {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        }
+
+        expect(byName.get("result_read")).toEqual(pure)
+
+        for (const name of [
+          "session_respond_permission",
+          "session_answer_question",
+          "session_pick_options",
+        ]) {
+          expect(byName.get(name)).toMatchObject({ openWorldHint: true, readOnlyHint: false })
+        }
+
+        if (profile === "full") {
+          const context = inventory.filter((tool) => text(tool.name).startsWith("context_"))
+
+          expect(context).toHaveLength(18)
+          expect(context.every((tool) => record(tool.annotations).openWorldHint === true)).toBe(
+            true,
+          )
+
+          for (const name of ["daemon_clear_mcp_auth", "droid_clear_mcp_auth"]) {
+            expect(byName.get(name)).toMatchObject({ destructiveHint: true })
+          }
+        } else {
+          for (const name of ["tools_search", "tools_describe"])
+            expect(byName.get(name)).toEqual(pure)
+
+          for (const name of ["tool_call", "batch"]) {
+            expect(byName.get(name)).toEqual({
+              readOnlyHint: false,
+              destructiveHint: true,
+              idempotentHint: false,
+              openWorldHint: true,
+            })
+          }
+        }
+      } finally {
+        await server.close()
+      }
+    },
+  )
+
+  it("recovers a truncated full-profile result without repeating the operation", async () => {
+    const value = "x".repeat(20_000)
+
+    const daemon = await startFakeDaemon(join(sandbox, "large-result.sock"), {
+      onRequest: ({ method }): ScriptedReply =>
+        method === "daemon.authenticate"
+          ? { result: { userId: "fixture-user", orgId: "fixture-org" } }
+          : {
+              result: {
+                sessions: [
+                  {
+                    sessionId: "fixture",
+                    hostId: "fixture-host",
+                    workingState: "idle",
+                    updatedAt: 1,
+                    cwd: value,
+                  },
+                ],
+              },
+            },
+    })
+
+    const server = await httpServer({
+      profile: "full",
+      readOnly: true,
+      guidanceRequired: false,
+      authTokens: TOKENS,
+      daemonEndpoint: { socketPath: daemon.socketPath },
+      daemonAuth: { apiKey: "fixture-daemon-key" },
+    })
+
+    try {
+      const request = httpClient(server, ALICE)
+
+      await request("initialize")
+      expect(
+        toolNames(result(await request("tools/list"))).tools.map((tool) => tool.name),
+      ).toContain("result_read")
+
+      const payload = record(toolValue(await call(request, "daemon_list_opened_sessions")))
+
+      expect(payload.truncated).toBe(true)
+
+      const page = record(
+        toolValue(await call(request, "result_read", { ref: payload.ref, length: 256 })),
+      )
+
+      expect(page.chunk).toEqual(expect.stringContaining("fixture"))
+      expect(
+        daemon.requests.filter(({ method }) => method === "daemon.list_opened_sessions"),
+      ).toHaveLength(1)
+    } finally {
+      await server.close()
+      await daemon.close()
+    }
+  })
+
+  it("redirects compact direct calls and preserves unsupported daemon diagnostics", async () => {
+    const daemon = await startFakeDaemon(join(sandbox, "unsupported.sock"), {
+      onRequest: ({ method }): ScriptedReply =>
+        method === "daemon.authenticate"
+          ? { result: { userId: "fixture-user", orgId: "fixture-org" } }
+          : { error: { code: -32601, message: "not supported" } },
+    })
+
+    const server = await httpServer({
+      guidanceRequired: false,
+      authTokens: TOKENS,
+      daemonEndpoint: { socketPath: daemon.socketPath },
+      daemonAuth: { apiKey: "fixture-daemon-key" },
+    })
+
+    try {
+      const request = httpClient(server, ALICE)
+
+      await request("initialize")
+
+      const direct = await call(request, "daemon_list_opened_sessions")
+
+      expect(direct.error?.message).toBe("invoke daemon_list_opened_sessions using tool_call")
+      expect(daemon.requests).toHaveLength(0)
+      expect(
+        toolFailure(await call(request, "tool_call", { name: "daemon_list_opened_sessions" })),
+      ).toMatchObject({
+        code: "daemon_method_unsupported",
+        message: expect.stringMatching(
+          /daemon\.list_opened_sessions is unsupported in protocol \d/,
+        ),
+      })
+    } finally {
+      await server.close()
+      await daemon.close()
+    }
+  })
+
   it("scrubs all configured bearer keys from a daemon peer reply for one caller", async () => {
     const socketPath = join(sandbox, "bearer-disclosure.sock")
 
@@ -1147,9 +1349,12 @@ describe("httpServer", () => {
 
         await request("initialize")
 
-        const names = toolNames(result(await request("tools/list"))).tools.map((tool) => tool.name)
+        const inventory = records(record(result(await request("tools/list"))).tools)
+
+        const names = inventory.map((tool) => text(tool.name))
 
         expect(names).toContain("session_list")
+        expect(names).toContain("result_read")
         expect(names).not.toContain("session_create")
         expect(names).not.toContain("daemon_initialize_session")
         expect(names).not.toContain("daemon_load_session")
@@ -1162,6 +1367,17 @@ describe("httpServer", () => {
         expect(direct.error?.data).toMatchObject({ code: "unknown_operation" })
 
         if (profile === "compact") {
+          for (const name of ["tool_call", "batch"]) {
+            const tool = inventory.find((entry) => entry.name === name)
+
+            expect(tool?.annotations).toEqual({
+              readOnlyHint: true,
+              destructiveHint: false,
+              idempotentHint: false,
+              openWorldHint: true,
+            })
+          }
+
           const search = record(toolValue(await call(request, "tools_search", { limit: 30 })))
 
           const described = record(
@@ -1172,14 +1388,18 @@ describe("httpServer", () => {
             ),
           )
 
-          const batch = record(
-            toolValue(
+          const batchReply = toolEnvelope(
+            result(
               await call(request, "batch", {
-                steps: [{ name: "session_create", arguments: args }, { name: "session_list" }],
+                steps: [{ name: "session_list" }, { name: "session_create", arguments: args }],
                 stopOnError: false,
               }),
             ),
           )
+
+          expect(batchReply.isError).toBe(true)
+
+          const batch = record(batchReply.structuredContent)
 
           const found = records(search.tools)
 
@@ -1191,7 +1411,14 @@ describe("httpServer", () => {
               await call(request, "tool_call", { name: "session_create", arguments: args }),
             ).code,
           ).toBe("unknown_operation")
-          expect(batch).toMatchObject({ completed: 1, failed: 1 })
+          expect(batch).toMatchObject({
+            completed: 1,
+            failed: 1,
+            steps: [
+              { status: "ok", result: { sessions: [] } },
+              { error: { code: "unknown_operation" } },
+            ],
+          })
         }
       } finally {
         await server.close()
@@ -1847,7 +2074,13 @@ describe("httpServer", () => {
               code: "unknown_operation",
               message: expected,
             })
-            expect(toolValue(await call(request, "batch", { steps: [{ name }] }))).toMatchObject({
+
+            const failedBatch = toolEnvelope(
+              result(await call(request, "batch", { steps: [{ name }] })),
+            )
+
+            expect(failedBatch.isError).toBe(true)
+            expect(failedBatch.structuredContent).toMatchObject({
               steps: [{ error: { code: "unknown_operation", message: expected } }],
             })
           }

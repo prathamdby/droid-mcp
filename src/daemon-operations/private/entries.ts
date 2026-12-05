@@ -462,7 +462,11 @@ export const admitPaths = (
 
   const check = (name: string, path: string): Effect.Effect<string, InvalidInput> => {
     const failure = () =>
-      new InvalidInput({ message: name + " must name a canonical path inside a workspace root" })
+      new InvalidInput({
+        message:
+          name +
+          " must name a canonical absolute path inside an approved workspace root; ask the operator to add --workspace-root if needed",
+      })
 
     if (path.trim().length === 0 || path.includes("\0")) return Effect.fail(failure())
 

@@ -106,6 +106,7 @@ export class PeerRejected extends Schema.TaggedError<PeerRejected>()("PeerReject
   method: Schema.optional(Schema.String),
   detail: Schema.optional(Schema.String),
   protocolMismatch: Schema.optional(Schema.String),
+  protocolVersion: Schema.optional(Schema.String),
 }) {}
 
 /**
@@ -720,6 +721,7 @@ export const daemonLinkLayer = (
               message: "the daemon rejected the request",
               code: outcome.code,
               method: binding.method,
+              protocolVersion: link.protocolVersion,
               detail,
             }
 

@@ -178,6 +178,7 @@ export const buildRoster = (
 })
 
 export interface ViewOptions {
+  readonly readOnly?: boolean
   readonly roster: OperationRoster
   readonly profile: "compact" | "full"
   readonly directNames?: ReadonlyArray<OperationId>
@@ -208,6 +209,7 @@ export interface View {
 }
 
 interface ViewBody extends View {
+  readonly readOnly: boolean
   readonly aliasMap: ReadonlyMap<string, OperationId>
   readonly unserved: ReadonlyMap<string, ReadonlyArray<string>>
   readonly index: ReadonlyMap<OperationId, SearchEntry<OperationSnapshot>>
@@ -241,7 +243,7 @@ export const createView = (options: ViewOptions): View => {
   const advertised =
     options.profile === "compact"
       ? [...installedDirects, ...COMPACT_DISPATCH_NAMES]
-      : snapshots.map((snapshot) => snapshot.id)
+      : [...snapshots.map((snapshot) => snapshot.id), "result_read"]
 
   const counts: Record<OperationFamily, number> = {
     server: 0,
@@ -293,6 +295,7 @@ export const createView = (options: ViewOptions): View => {
     [viewBrand]: true,
     roster: options.roster,
     profile: options.profile,
+    readOnly: options.readOnly ?? false,
     serverName: options.serverName ?? "droid-mcp",
     maxInlineBytes: clampInlineBytes(options.maxInlineBytes),
     directNames: Object.freeze(installedDirects.slice()),
@@ -676,12 +679,37 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
 
 const dispatchMeta = new Map<string, DispatchToolMeta>(dispatchTools)
 
+export const compactDispatchRequired = (view: View, name: string): boolean => {
+  const body = readView(view)
+
+  return (
+    body.profile === "compact" &&
+    !body.advertisedNames.includes(name) &&
+    body.index.has(body.aliasMap.get(name) ?? name)
+  )
+}
+
+const dispatchAnnotations = (body: ViewBody, name: string) => {
+  if (name === "batch" || name === "tool_call") {
+    return {
+      readOnlyHint: body.readOnly,
+      destructiveHint: !body.readOnly,
+      idempotentHint: false,
+      openWorldHint:
+        !body.readOnly || body.roster.descriptions.some((op) => op.annotations.openWorldHint),
+    }
+  }
+
+  return { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+}
+
 // ---------------------------------------------------------------------------
 // Invocation failure translation into the { code, message } vocabulary
 // ---------------------------------------------------------------------------
 
 const translateFailure = (failure: {
   readonly _tag: string
+  readonly code?: string
   readonly message?: string
   readonly detail?: string
 }): StepFailure =>
@@ -707,11 +735,15 @@ const translateFailure = (failure: {
     })),
     Match.when("GuidanceRequired", () => ({
       code: "guidance_required",
-      message: failure.message ?? "the guide must be delivered before this operation",
+      message:
+        (failure.message ?? "the guide must be delivered before this operation") +
+        "; call skill_read first",
     })),
     Match.when("Denied", () => ({
       code: "denied",
-      message: failure.message ?? "the operation exceeds the granted authority",
+      message:
+        (failure.message ?? "the operation exceeds --max-autonomy") +
+        "; call server_info for the active limits",
     })),
     Match.when("authority_unverifiable", () => ({
       code: "authority_unverifiable",
@@ -726,7 +758,7 @@ const translateFailure = (failure: {
       message: failure.message ?? "the target is unavailable",
     })),
     Match.when("PeerFailure", () => ({
-      code: "peer_failure",
+      code: failure.code === "daemon_method_unsupported" ? failure.code : "peer_failure",
       message: failure.message ?? "the peer rejected the operation",
     })),
     Match.when("MalformedPeerReply", () => ({
@@ -747,7 +779,9 @@ const translateFailure = (failure: {
     })),
     Match.when("OperationDenied", () => ({
       code: "denied",
-      message: failure.message ?? "the operation was denied",
+      message:
+        (failure.message ?? "the operation was denied") +
+        "; call server_info for the active limits",
     })),
     Match.when("DisclosureRefused", () => ({
       code: "disclosure_refused",
@@ -830,7 +864,9 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
 
         const next = body.advertisedNames.includes("tools_search") ? "tools_search" : "tools/list"
 
-        return "no operation named " + shortName(name) + "; find one with " + next
+        const limits = body.readOnly ? "; check --read-only in server_info" : ""
+
+        return "no operation named " + shortName(name) + "; find one with " + next + limits
       }
 
       /**
@@ -1055,6 +1091,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
               direct: false,
               description: meta?.description ?? name,
               inputSchema: meta?.inputSchema ?? {},
+              annotations: dispatchAnnotations(body, name),
             })
           }
 
@@ -1462,14 +1499,14 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
           return (
             "This server exposes " +
             String(body.toolCount) +
-            " direct operation tools covering " +
+            " tools, including result_read, covering " +
             String(body.operationCount) +
             " installed operations across the " +
             familyList(body) +
             " families. Each tool validates its own arguments, enforces the authority " +
             "ceiling and guidance prerequisites, and reports failures as " +
             "{ code, message }. Confirm with the user before an operation whose hints " +
-            "say destructive."
+            "say destructive. Use result_read to recover a truncated result."
           )
         }
 

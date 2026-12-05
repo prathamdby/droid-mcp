@@ -460,7 +460,7 @@ try {
 
   record(
     "full-advertises-every-operation",
-    report.inventories.full.toolCount === report.inventories.full.operationCount &&
+    report.inventories.full.toolCount === report.inventories.full.operationCount + 1 &&
       report.inventories.full.familyCounts.daemon === 0 &&
       report.inventories.full.familyCounts.droid === 0,
     JSON.stringify(report.inventories.full.familyCounts),

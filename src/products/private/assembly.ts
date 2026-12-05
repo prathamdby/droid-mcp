@@ -272,6 +272,7 @@ export const assemblePipeline = async (
 
         const view = createView({
           roster,
+          readOnly,
           profile: options.profile ?? "compact",
           serverName: options.serverName ?? "droid-mcp",
           unservedHints: {

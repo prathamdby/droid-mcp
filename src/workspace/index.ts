@@ -169,7 +169,11 @@ let nextWorkspaceSequence = 0
 const nextWorkspaceId = (): string => "workspace:" + String(++nextWorkspaceSequence)
 
 const rootDenied = (path: string): RootDenied =>
-  new RootDenied({ message: "path is outside the permitted roots", path })
+  new RootDenied({
+    message:
+      "pass a canonical absolute cwd inside an approved root or ask the operator to add --workspace-root",
+    path,
+  })
 
 const workspaceClosed = (workspaceId: string): WorkspaceClosed =>
   new WorkspaceClosed({ message: "workspace is closed", workspaceId })
@@ -247,7 +251,8 @@ export const workspacesLayer = (
           if (options?.canonical === true && resolve(path) !== canonical.value) {
             return Effect.fail(
               new RootDenied({
-                message: "pass the canonical absolute workspace path: " + canonical.value,
+                message:
+                  "pass a canonical absolute workspace path inside an approved root or ask the operator to add --workspace-root",
                 path,
               }),
             )

@@ -47,10 +47,14 @@ export const stdioServer = async (options: StdioOptions): Promise<StdioServerHan
     const forwarded = Effect.runPromise(
       endpoint.notifications().pipe(
         Stream.runForEach((notification) =>
-          Effect.sync(() => {
+          Effect.promise(() => {
             pending = pending.then(() => {
-              output.write(JSON.stringify(encodeNotification(notification)) + "\n")
+              if (endpoint.isSubscribed(notification.params.uri)) {
+                output.write(JSON.stringify(encodeNotification(notification)) + "\n")
+              }
             })
+
+            return pending
           }),
         ),
       ),

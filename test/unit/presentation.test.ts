@@ -428,7 +428,7 @@ describe("advertise", () => {
     expect(inventory.providerKinds).toEqual(["daemon", "hosted", "context"])
   })
 
-  it("full advertises every installed operation directly and no dispatch tools", () => {
+  it("full advertises every installed operation and result recovery", () => {
     const services = makeServices()
     const who = makeInvocation(services.callers, "alice")
     const { roster } = bindFixtures(services, allFixtures)
@@ -436,7 +436,7 @@ describe("advertise", () => {
     const view = createView({ roster, profile: "full" })
     const inventory = succeed(services.presentation.advertise(view, who))
 
-    expect(inventory.toolCount).toBe(allFixtures.length)
+    expect(inventory.toolCount).toBe(allFixtures.length + 1)
     expect(inventory.operationCount).toBe(allFixtures.length)
 
     const names = inventory.tools.map((tool) => tool.name)
@@ -446,7 +446,9 @@ describe("advertise", () => {
     expect(names).not.toContain("tools_search")
     expect(names).not.toContain("tool_call")
     expect(names).not.toContain("batch")
-    expect(inventory.tools.every((tool) => tool.direct)).toBe(true)
+    expect(inventory.tools.filter((tool) => !tool.direct).map((tool) => tool.name)).toEqual([
+      "result_read",
+    ])
   })
 
   it("counts adjust automatically when an optional provider contributes nothing", () => {
@@ -1844,7 +1846,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain(String(allFixtures.length) + " direct operation tools")
+    expect(text).toContain(String(allFixtures.length + 1) + " tools, including result_read")
     expect(text).not.toContain("tools_search")
   })
 

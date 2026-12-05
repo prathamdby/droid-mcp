@@ -190,7 +190,7 @@ const denyKnownExcess = (ceiling: AutonomyLevel, demand: Demand): Effect.Effect<
   if (demand.requestedLevel !== undefined && !autonomyWithinCap(demand.requestedLevel, ceiling)) {
     return Effect.fail(
       new Denied({
-        message: "requested autonomy exceeds the effective ceiling",
+        message: "requested autonomy exceeds the effective --max-autonomy ceiling",
         requestedLevel: demand.requestedLevel,
         ceiling,
         reason: "requested_level_exceeds_ceiling",
@@ -258,7 +258,7 @@ export const authorityLayer = (options: AuthorityOptions): Layer.Layer<Authority
     const admission: AuthorityApi["admission"] = (demand, evidence) => {
       if (options.readOnly === true && demand.effect !== "read") {
         return new Denied({
-          message: "the server is in read-only mode",
+          message: "the server is in --read-only mode",
           ceiling: maxAutonomy,
           reason: "read_only",
         })

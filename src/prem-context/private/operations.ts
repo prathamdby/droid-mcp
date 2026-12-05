@@ -310,28 +310,28 @@ const readOnly: OperationAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
-  openWorldHint: false,
+  openWorldHint: true,
 }
 
 const writeAnnotations: OperationAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
   idempotentHint: false,
-  openWorldHint: false,
+  openWorldHint: true,
 }
 
 const idempotentWrite: OperationAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
   idempotentHint: true,
-  openWorldHint: false,
+  openWorldHint: true,
 }
 
 const destructive: OperationAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
-  openWorldHint: false,
+  openWorldHint: true,
 }
 
 const spaceTarget = (spaceId: string): TargetRef => ({ kind: "context", id: spaceId })

@@ -439,7 +439,7 @@ export const hostedOperation = <I>(
     inputSchema: parts.decode.inputSchema,
     effect: parts.effect,
     replay: parts.replay,
-    annotations: parts.annotations,
+    annotations: { ...parts.annotations, readOnlyHint: parts.effect === "read" },
   }
 
   const facts: OperationFacts =
