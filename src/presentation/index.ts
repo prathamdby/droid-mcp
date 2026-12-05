@@ -178,6 +178,7 @@ export const buildRoster = (
 })
 
 export interface ViewOptions {
+  readonly guidanceRequired?: boolean
   readonly readOnly?: boolean
   readonly roster: OperationRoster
   readonly profile: "compact" | "full"
@@ -209,6 +210,7 @@ export interface View {
 }
 
 interface ViewBody extends View {
+  readonly guidanceRequired: boolean
   readonly readOnly: boolean
   readonly aliasMap: ReadonlyMap<string, OperationId>
   readonly unserved: ReadonlyMap<string, ReadonlyArray<string>>
@@ -296,6 +298,7 @@ export const createView = (options: ViewOptions): View => {
     roster: options.roster,
     profile: options.profile,
     readOnly: options.readOnly ?? false,
+    guidanceRequired: options.guidanceRequired ?? true,
     serverName: options.serverName ?? "droid-mcp",
     maxInlineBytes: clampInlineBytes(options.maxInlineBytes),
     directNames: Object.freeze(installedDirects.slice()),
@@ -394,6 +397,7 @@ export type DiscoveryPage = Data.TaggedEnum<{
 export const DiscoveryPage = Data.taggedEnum<DiscoveryPage>()
 
 export interface CallRequest {
+  readonly source?: "direct" | "tool_call"
   readonly name: string
   readonly arguments?: Schema.Json
   readonly select?: string
@@ -522,6 +526,7 @@ export class InvalidResultRange extends Schema.TaggedError<InvalidResultRange>()
 // ---------------------------------------------------------------------------
 
 export interface PresentationApi {
+  readonly metrics: () => Schema.Json
   readonly advertise: (view: View, who: Invocation) => Effect.Effect<Inventory, ViewRefused>
   readonly describe: (
     view: View,
@@ -679,7 +684,7 @@ const dispatchTools: ReadonlyArray<readonly [string, DispatchToolMeta]> = [
 
 const dispatchMeta = new Map<string, DispatchToolMeta>(dispatchTools)
 
-export const compactDispatchRequired = (view: View, name: string): boolean => {
+const compactDispatchRequired = (view: View, name: string): boolean => {
   const body = readView(view)
 
   return (
@@ -842,6 +847,71 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
       const capabilities = yield* Capabilities
       const artifacts = yield* Artifacts
 
+      type Source = "direct" | "tool_call" | "batch"
+
+      type Outcome = "succeeded" | "failed" | "blocked" | "previews"
+
+      interface Counts {
+        calls: number
+        succeeded: number
+        failed: number
+        blocked: number
+        previews: number
+        totalDurationMs: number
+        readonly sources: Record<Source, number>
+      }
+
+      const operations = new Map<string, Counts>()
+      const removedNameHits = new Map<string, number>()
+      const sources: Record<Source, number> = { direct: 0, tool_call: 0, batch: 0 }
+
+      const blockedCodes = new Set([
+        "denied",
+        "authority_unverifiable",
+        "guidance_required",
+        "invalid_arguments",
+        "confirmation_invalid",
+        "not_visible",
+      ])
+
+      const record = (
+        canonical: string,
+        source: Source,
+        outcome: Outcome,
+        duration: number,
+      ): void => {
+        const counts = operations.get(canonical) ?? {
+          calls: 0,
+          succeeded: 0,
+          failed: 0,
+          blocked: 0,
+          previews: 0,
+          totalDurationMs: 0,
+          sources: { direct: 0, tool_call: 0, batch: 0 },
+        }
+
+        counts.calls += 1
+        counts[outcome] += 1
+        counts.sources[source] += 1
+        counts.totalDurationMs += duration
+        operations.set(canonical, counts)
+      }
+
+      const recordRemoved = (body: ViewBody, name: string): void => {
+        if (body.unserved.has(name)) removedNameHits.set(name, (removedNameHits.get(name) ?? 0) + 1)
+      }
+
+      const metrics = (): Schema.Json => ({
+        sources: { ...sources },
+        operations: Object.fromEntries(
+          [...operations].map(([name, entry]) => [
+            name,
+            { ...entry, sources: { ...entry.sources } },
+          ]),
+        ),
+        removedNameHits: Object.fromEntries(removedNameHits),
+      })
+
       /**
        * Resolves a caller-supplied name to the canonical operation id: view
        * aliases first, then the discovery index. A name absent from the
@@ -879,20 +949,42 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
         who: Invocation,
         name: string,
         args: Schema.Json,
-      ): Effect.Effect<StepOutcome, never> =>
-        Effect.match(
-          capabilities.invoke(view.roster.catalog, who, resolveName(readView(view), name), args),
-          {
-            onFailure: (failure): StepOutcome => ({
-              ok: false,
-              failure: translateFailure(failure),
-            }),
-            onSuccess: (released): StepOutcome => ({
-              ok: true,
-              released,
-            }),
-          },
-        )
+        source: Source,
+      ): Effect.Effect<StepOutcome> =>
+        Effect.gen(function* () {
+          const body = readView(view)
+          const canonical = resolveName(body, name)
+          const started = performance.now()
+
+          const result = yield* Effect.match(
+            capabilities.invoke(view.roster.catalog, who, canonical, args),
+            {
+              onFailure: (error): StepOutcome => ({ ok: false, failure: translateFailure(error) }),
+              onSuccess: (released): StepOutcome => ({ ok: true, released }),
+            },
+          )
+
+          const schema = body.index.get(canonical)?.description.inputSchema["properties"]
+
+          const confirmation =
+            schema !== undefined &&
+            isArgumentObject(schema) &&
+            Object.hasOwn(schema, "confirmToken")
+
+          const confirmed = isArgumentObject(args) && Object.hasOwn(args, "confirmToken")
+
+          const outcome = result.ok
+            ? confirmation && !confirmed
+              ? "previews"
+              : "succeeded"
+            : blockedCodes.has(result.failure.code)
+              ? "blocked"
+              : "failed"
+
+          record(canonical, source, outcome, performance.now() - started)
+
+          return result
+        })
 
       const isKnown = (view: View, name: string): boolean => {
         const body = readView(view)
@@ -1089,7 +1181,10 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             tools.push({
               name,
               direct: false,
-              description: meta?.description ?? name,
+              description:
+                (body.guidanceRequired && (name === "tools_search" || name === "tool_call")
+                  ? "Call skill_read before gated work. "
+                  : "") + (meta?.description ?? name),
               inputSchema: meta?.inputSchema ?? {},
               annotations: dispatchAnnotations(body, name),
             })
@@ -1226,11 +1321,32 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
       // call
       // -------------------------------------------------------------------
 
+      const completeInline = (released: ClientReleased, presented: Presented, select?: string) =>
+        Presented.$is("Inline")(presented) && (select === undefined || select === "")
+          ? capabilities.completeDelivery(released)
+          : Effect.void
+
       const call: PresentationApi["call"] = (view, who, request) =>
         Effect.gen(function* () {
           const body = readView(view)
 
+          const source = request.source ?? "direct"
+
+          sources[source] += 1
+
+          if (request.source === "direct" && compactDispatchRequired(view, request.name)) {
+            record(resolveName(body, request.name), source, "blocked", 0)
+
+            return yield* new CallFailure({
+              code: "unknown_operation",
+              message: "invoke " + shortName(request.name) + " using tool_call",
+              operation: shortName(request.name),
+            })
+          }
+
           if (!isKnown(view, request.name)) {
+            recordRemoved(body, request.name)
+
             return yield* Effect.fail(
               new CallFailure({
                 code: "unknown_operation",
@@ -1241,7 +1357,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
           }
 
           const args = request.arguments === undefined ? {} : request.arguments
-          const outcome = yield* runOperation(view, who, request.name, args)
+          const outcome = yield* runOperation(view, who, request.name, args, source)
 
           if (!outcome.ok) {
             return yield* Effect.fail(
@@ -1258,6 +1374,8 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
             outcome.released,
             request.select,
             clampMaxBytes(request.maxBytes, body.maxInlineBytes),
+          ).pipe(
+            Effect.tap((presented) => completeInline(outcome.released, presented, request.select)),
           )
         })
 
@@ -1337,7 +1455,11 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
               continue
             }
 
+            sources.batch += 1
+
             if (!isKnown(view, step.name)) {
+              recordRemoved(body, step.name)
+
               steps.push({
                 id,
                 name: shortName(step.name),
@@ -1369,7 +1491,7 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
                 })
               }
 
-              const outcome = yield* runOperation(view, who, step.name, args)
+              const outcome = yield* runOperation(view, who, step.name, args, "batch")
 
               if (!outcome.ok) {
                 return yield* Effect.fail(outcome.failure)
@@ -1379,7 +1501,9 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
               // before select or preview truncation of the step report.
               results.set(id, outcome.released)
 
-              return yield* presentValue(who, outcome.released, step.select, perStepBytes)
+              return yield* presentValue(who, outcome.released, step.select, perStepBytes).pipe(
+                Effect.tap((presented) => completeInline(outcome.released, presented, step.select)),
+              )
             }).pipe(
               Effect.match({
                 onFailure: (failure: StepFailure | ReferenceProblem): BatchStepReport => {
@@ -1494,45 +1618,36 @@ export const presentationLayer: Layer.Layer<Presentation, never, Capabilities | 
 
       const instructions: PresentationApi["instructions"] = (view) => {
         const body = readView(view)
+        const backends: Array<string> = []
 
-        if (body.profile === "full") {
-          return (
-            "This server exposes " +
-            String(body.toolCount) +
-            " tools, including result_read, covering " +
-            String(body.operationCount) +
-            " installed operations across the " +
-            familyList(body) +
-            " families. Each tool validates its own arguments, enforces the authority " +
-            "ceiling and guidance prerequisites, and reports failures as " +
-            "{ code, message }. Confirm with the user before an operation whose hints " +
-            "say destructive. Use result_read to recover a truncated result."
-          )
-        }
+        if (body.providerKinds.includes("daemon"))
+          backends.push("local daemon sessions and automations")
 
-        return (
-          "This server exposes " +
-          String(body.toolCount) +
-          " tools: " +
-          String(body.directNames.length) +
-          " direct tools plus tools_search, tools_describe, tool_call, batch and " +
-          "result_read, covering " +
-          String(body.operationCount) +
-          " installed operations across the " +
-          familyList(body) +
-          " families. Find operations with tools_search, read their schemas with " +
-          "tools_describe, and run them with tool_call or batch — dispatch enters the " +
-          "same validation, authority and disclosure pipeline as a direct call. Large " +
-          "results return a preview and ref; continue with result_read. An " +
-          "invalid_select completion carries the finished result's ref; do not repeat " +
-          "the operation. Confirm with the user before an operation whose hints say " +
-          "destructive."
-        )
+        if (body.providerKinds.includes("hosted")) backends.push("the hosted Factory API")
+
+        if (body.providerKinds.includes("context"))
+          backends.push("Prem Context spaces and documents")
+
+        const purpose =
+          "Use Droid MCP to run and observe Factory Droid coding sessions in approved local workspaces" +
+          (backends.length === 0 ? "." : " and to work with " + backends.join(", ") + ".")
+
+        return [
+          purpose,
+          body.guidanceRequired
+            ? "Call skill_read first before a gated operation. Pass topic for a focused workflow guide."
+            : "Use skill_read with an optional topic for workflow guidance; the receipt gate is disabled.",
+          "Keep IDs separate: local session_*, daemon daemon_*/droid_*, hosted rest_*, and stored context_* IDs are not interchangeable.",
+          body.readOnly
+            ? "This server is read-only: mutations and session starts are disabled. Ask the operator to remove --read-only or clear DROID_MCP_READ_ONLY for writes."
+            : "Destructive, spending, and shared-impact operations that require confirmation first return { preview: true, confirmToken }. Show the preview to the user and add confirmToken to the same arguments only after explicit approval. Never chain preview tokens in batch.",
+          "Recover truncated results or failed selections with result_read and the returned ref. Do not repeat the operation.",
+          body.profile === "compact"
+            ? "Call advertised direct tools without searching. For other installed operations, use tools_search, then tools_describe and tool_call or batch. Reuse known schemas."
+            : "Call advertised tools directly; use result_read for any truncated ref.",
+        ].join(" ")
       }
 
-      const familyList = (body: ViewBody): string =>
-        OPERATION_FAMILIES.filter((family) => body.familyCounts[family] > 0).join(", ")
-
-      return { advertise, describe, call, batch, continueResult, instructions }
+      return { advertise, describe, call, batch, continueResult, instructions, metrics }
     }),
   )

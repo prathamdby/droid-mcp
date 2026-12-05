@@ -70,7 +70,7 @@ describe("document retrieval", () => {
     expect(doc.part).toBe("SKILL.md")
     expect(doc.isRoot).toBe(true)
     expect(doc.content).toContain("# Droid")
-    expect(doc.content).toContain("## Route once")
+    expect(doc.content).toContain("approved local workspaces")
     expect(doc.content.length).toBeGreaterThan(1000)
   })
 
@@ -82,7 +82,7 @@ describe("document retrieval", () => {
 
       expect(doc.part).toBe(part)
       expect(doc.isRoot).toBe(false)
-      expect(doc.content.length).toBeGreaterThan(500)
+      expect(doc.content).toMatch(/^# /)
     }
   })
 

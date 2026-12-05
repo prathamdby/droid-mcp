@@ -18,7 +18,10 @@ import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 
 import type { Conversation } from "../caller/index.ts"
-import { GUIDE_DOCUMENTS, ROOT_PART } from "./private/content.ts"
+import { guideDocuments, ROOT_PART, TOPICS, partOfTopic } from "./private/content.ts"
+import type { GuideAudience } from "./private/content.ts"
+
+export { ROOT_PART, TOPICS, partOfTopic }
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -78,7 +81,7 @@ interface RootDeliveryBody {
 }
 
 /** Options for the guidance gate. */
-export interface GuidanceOptions {
+export interface GuidanceOptions extends GuideAudience {
   /**
    * When `false`, `check` succeeds without any receipt. Defaults to `true`.
    */
@@ -139,6 +142,10 @@ export interface GuidanceApi {
     prerequisite: Prerequisite,
   ) => Effect.Effect<void, GuidanceRequired>
   /** Whether this exact conversation scope currently holds a receipt. */
+  readonly recordDelivery: (
+    scope: Conversation,
+    doc: GuideText,
+  ) => Effect.Effect<void, ReceiptRejected>
   readonly hasReceipt: (scope: Conversation, prerequisite: Prerequisite) => Effect.Effect<boolean>
 }
 
@@ -156,8 +163,6 @@ const missing = (edition: string, part: string): GuideMissing =>
     edition,
     part,
   })
-
-const documentByPart = new Map(GUIDE_DOCUMENTS.map((entry) => [entry.part, entry]))
 
 const knownEdition = (edition: GuideEdition): boolean => edition === CURRENT_GUIDE_EDITION
 
@@ -180,6 +185,7 @@ const readDelivery = (delivered: RootDelivery): RootDeliveryBody =>
  */
 export const guidanceLayer = (options?: GuidanceOptions): Layer.Layer<Guidance> => {
   const required = options?.required ?? true
+  const documents = () => guideDocuments(options ?? {})
   const maxReceipts = Math.max(1, Math.floor(options?.maxReceipts ?? DEFAULT_MAX_RECEIPTS))
 
   return Layer.sync(Guidance, () => {
@@ -215,7 +221,7 @@ export const guidanceLayer = (options?: GuidanceOptions): Layer.Layer<Guidance> 
       Effect.suspend(() => {
         if (!knownEdition(edition)) return Effect.fail(missing(edition, part))
 
-        const entry = documentByPart.get(part)
+        const entry = documents().find((entry) => entry.part === part)
 
         if (entry === undefined) return Effect.fail(missing(edition, part))
 
@@ -231,7 +237,7 @@ export const guidanceLayer = (options?: GuidanceOptions): Layer.Layer<Guidance> 
       Effect.suspend(() => {
         if (!knownEdition(edition)) return Effect.fail(missing(edition, ""))
 
-        return Effect.succeed(GUIDE_DOCUMENTS.map((entry) => entry.part))
+        return Effect.succeed(documents().map((entry) => entry.part))
       })
 
     const confirmRootDelivery: GuidanceApi["confirmRootDelivery"] = (doc) =>
@@ -245,7 +251,7 @@ export const guidanceLayer = (options?: GuidanceOptions): Layer.Layer<Guidance> 
           )
         }
 
-        const entry = documentByPart.get(doc.part)
+        const entry = documents().find((entry) => entry.part === doc.part)
 
         const genuine =
           doc.isRoot === true &&
@@ -296,6 +302,17 @@ export const guidanceLayer = (options?: GuidanceOptions): Layer.Layer<Guidance> 
     const hasReceipt: GuidanceApi["hasReceipt"] = (scope, prerequisite) =>
       Effect.sync(() => recall(receiptKey(scope, prerequisite.edition)))
 
-    return { document, listParts, confirmRootDelivery, acknowledge, check, hasReceipt }
+    const recordDelivery: GuidanceApi["recordDelivery"] = (scope, doc) =>
+      Effect.flatMap(confirmRootDelivery(doc), (proof) => acknowledge(scope, proof))
+
+    return {
+      document,
+      listParts,
+      confirmRootDelivery,
+      acknowledge,
+      recordDelivery,
+      check,
+      hasReceipt,
+    }
   })
 }

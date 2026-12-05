@@ -302,6 +302,11 @@ export interface Definition<I, O> {
     protect: ProtectValues,
   ) => Effect.Effect<O, OperationFailure>
   readonly classify: (input: I, output: O) => ReleaseInput
+  readonly afterRelease?: (
+    who: Invocation,
+    output: O,
+    released: Released<"client">,
+  ) => Effect.Effect<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +679,7 @@ const previewTarget = (target: TargetRef, args: Schema.Json) => {
 // ---------------------------------------------------------------------------
 
 export interface CapabilitiesApi {
+  readonly completeDelivery: (released: Released<"client">) => Effect.Effect<void>
   readonly bind: <I, O>(definition: Definition<I, O>) => BoundOperation
   readonly assemble: (
     entries: ReadonlyArray<BoundOperation>,
@@ -1104,6 +1110,17 @@ export const makeCapabilitiesLayer = (
       const authority = yield* Authority
       const guidance = yield* Guidance
       const disclosure = yield* Disclosure
+      const deliveries = new WeakMap<Released<"client">, Effect.Effect<void>>()
+
+      const completeDelivery: CapabilitiesApi["completeDelivery"] = (released) =>
+        Effect.suspend(() => {
+          const completed = deliveries.get(released)
+
+          deliveries.delete(released)
+
+          return completed ?? Effect.void
+        })
+
       const confirmationRandomBytes = options.confirmationRandomBytes ?? randomBytes
 
       const errorAccess: ErrorAudienceAccess = {
@@ -1381,6 +1398,13 @@ export const makeCapabilitiesLayer = (
                 ],
               })
               .pipe(
+                Effect.tap((released) =>
+                  Effect.sync(() => {
+                    const delivery = definition.afterRelease?.(who, output, released)
+
+                    if (delivery !== undefined) deliveries.set(released, delivery)
+                  }),
+                ),
                 Effect.mapError((failure) =>
                   definition.facts.effect === "read"
                     ? failure
@@ -1392,13 +1416,26 @@ export const makeCapabilitiesLayer = (
               )
           })
 
-        const facts =
-          confirmation === undefined
-            ? definition.facts
-            : {
-                ...definition.facts,
-                inputSchema: withConfirmationSchema(definition.facts.inputSchema),
-              }
+        const description =
+          (definition.facts.prerequisite === undefined
+            ? ""
+            : "Call skill_read before this operation. ") +
+          definition.facts.description +
+          (confirmation === undefined
+            ? ""
+            : " First call returns a preview with confirmToken; confirm only after user approval.") +
+          (confirmation?.kind === "spending"
+            ? " This can consume paid resources or incur charges."
+            : "")
+
+        const facts = {
+          ...definition.facts,
+          description,
+          inputSchema:
+            confirmation === undefined
+              ? definition.facts.inputSchema
+              : withConfirmationSchema(definition.facts.inputSchema),
+        }
 
         const body: BoundBody = {
           [boundBrand]: true,
@@ -1521,7 +1558,7 @@ export const makeCapabilitiesLayer = (
       const invoke: CapabilitiesApi["invoke"] = (catalog, who, id, input) =>
         Effect.flatMap(resolveEntry(catalog, id), (body) => body.execute(who, input))
 
-      return { bind, assemble, available, describe, invoke }
+      return { bind, assemble, available, describe, invoke, completeDelivery }
     }),
   )
 

@@ -102,6 +102,8 @@ export const embedded = async (options: EmbeddedOptions): Promise<EmbeddedRuntim
         }
       }
 
+      await Effect.runPromise(assembly.capabilities.completeDelivery(outcome.success))
+
       const json = releasedJson(outcome.success)
 
       return { ok: true, value: Option.getOrElse(json, () => null) }

@@ -30,6 +30,10 @@ Proceed when both commands succeed. Use the help output from that checkout to re
 
 ## 3. Configure credentials and providers
 
+Read the overview using `skill_read({})` and focused guides with `skill_read({ topic })`. `--no-guidance` only disables the prerequisite. If a tool returns a confirmation preview, obtain explicit user approval before sending the same arguments and `confirmToken`. Do not chain tokens in a batch. Recover saved output with `result_read` in either profile.
+
+Multiple HTTP keys provide separate local principals, not separate upstream accounts. Give keys only to trusted operators sharing the configured upstream access. Use separate server instances to enforce different credentials and workspace policies.
+
 Have the user make `FACTORY_API_KEY` available to the launch process through a client secret store, the service environment, or a private environment file. Keep credentials out of chat, shell history, command arguments, and the checkout. Check presence, not value. A shell export is not inherited by an already-running desktop client or service; configure that launcher directly. Use a separate, randomly generated `DROID_MCP_KEYS` bearer key for HTTP and store it in the client and server secret settings. Stdio uses no bearer key.
 
 Start with `--no-daemon` for local turns only. If daemon operations are needed, omit it. For the default owned daemon on Linux/macOS, create a private, launcher-owned directory and set `DROID_MCP_RUNTIME_DIR` to its absolute path before launching. The daemon uses `daemon.sock` inside it; keep the path short. For an existing daemon, use `--daemon-url` with its approved endpoint instead.

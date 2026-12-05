@@ -108,7 +108,14 @@ export const assemblePipeline = async (
   })
 
   const callersLive = callersLayer({ sharedSessions })
-  const guidanceLive = guidanceLayer({ required: guidanceRequired })
+  let providers: ReadonlyArray<string> = []
+
+  const guidanceLive = guidanceLayer({
+    required: guidanceRequired,
+    readOnly,
+    profile: options.profile,
+    providers: () => providers,
+  })
 
   const workspacesLive = Layer.provideMerge(
     workspacesLayer({ allowedRoots: options.workspaceRoots ?? [process.cwd()] }),
@@ -261,7 +268,7 @@ export const assemblePipeline = async (
         const presentation = yield* Presentation
 
         const allEntries = [
-          bindServerInfo(capabilities, maxAutonomy, readOnly, () => view),
+          bindServerInfo(capabilities, maxAutonomy, readOnly, () => view, presentation.metrics),
           bindSkillRead(capabilities, guidance),
           ...sessions.entries(),
           ...providerEntries,
@@ -273,6 +280,7 @@ export const assemblePipeline = async (
         const view = createView({
           roster,
           readOnly,
+          guidanceRequired,
           profile: options.profile ?? "compact",
           serverName: options.serverName ?? "droid-mcp",
           unservedHints: {
@@ -282,6 +290,8 @@ export const assemblePipeline = async (
             droid_list_mcp_registry: ["daemon_list_mcp_registry"],
           },
         })
+
+        providers = view.providerKinds
 
         return { view, roster, callers, capabilities, sessions, guidance, presentation }
       }).pipe(Effect.provide(context)),

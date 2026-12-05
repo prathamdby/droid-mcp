@@ -321,7 +321,7 @@ export const buildSessionOperations = (
   const sessionStream = bindOp({
     id: "session_stream",
     description:
-      "Submit a prompt to a live session. Omit delivery to wait up to waitMs and return events. detach returns immediately without an event dump; block waits until terminal or pending decision.",
+      "Run a Droid model turn on a live session. waitMs defaults to 20 s and accepts up to 300 s.",
     effect: "execute",
     replay: "no_retry",
     annotations: EXECUTE_ANNOTATIONS,
@@ -478,7 +478,7 @@ export const buildSessionOperations = (
   const sessionRun = bindOp({
     id: "session_run",
     description:
-      "Create a session and execute one turn. Automatically closes on terminal return or interruption; remains live and addressable if still running.",
+      "Start a local session and run a Droid model turn. waitMs defaults to 20 s and accepts up to 300 s.",
     effect: "execute",
     replay: "no_retry",
     annotations: EXECUTE_ANNOTATIONS,

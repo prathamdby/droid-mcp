@@ -1829,8 +1829,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain("16 tools")
-    expect(text).toContain(String(allFixtures.length) + " installed operations")
+    expect(text).toMatch(/^Use Droid MCP to run and observe Factory Droid/)
     expect(text).toContain("tools_search")
     expect(text).toContain("result_read")
     expect(text).toContain("session")
@@ -1846,7 +1845,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain(String(allFixtures.length + 1) + " tools, including result_read")
+    expect(text).toContain("use result_read for any truncated ref")
     expect(text).not.toContain("tools_search")
   })
 
@@ -1857,8 +1856,7 @@ describe("instructions", () => {
 
     const text = services.presentation.instructions(view)
 
-    expect(text).toContain(String(sessionFixtures.length) + " installed operations")
-    expect(text).not.toContain("daemon")
+    expect(text.split(".")[0]).not.toContain("daemon")
   })
 })
 

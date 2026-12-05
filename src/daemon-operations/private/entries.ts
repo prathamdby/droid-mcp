@@ -239,13 +239,169 @@ export const operationIdOf = (method: string): string => method.replaceAll(".", 
 export const familyOf = (method: string): "daemon" | "droid" =>
   method.startsWith("droid.") ? "droid" : "daemon"
 
-/** Description text is display-only; nothing ever reads it back for policy. */
-const descriptionOf = (method: string): string =>
-  "Daemon operation " +
-  operationIdOf(method) +
-  " (SDK method " +
-  method +
-  "). Consult the operation reference before use."
+/** Reviewed intent is independent of the wire method spelling and effect policy. */
+const INTENTS = new Map(
+  Object.entries({
+    acknowledge_mission_readiness_warning:
+      "Acknowledge a workspace readiness warning after reviewing its cause.",
+    add_marketplace: "Register a plugin marketplace source for the daemon.",
+    add_mcp_server: "Install an MCP server configuration for a daemon session.",
+    add_user_message: "Queue a message on an existing daemon session under its current authority.",
+    apply_automation_config: "Apply an automation configuration to its configured workspace.",
+    apply_user_preferences: "Persist the chosen daemon preferences for future work.",
+    archive_session: "Archive a daemon session when it no longer needs to appear in active lists.",
+    authenticate_mcp_server: "Start the authentication flow for a configured MCP server.",
+    cancel_mcp_auth: "Cancel a pending MCP authentication attempt.",
+    change_working_directory: "Move a daemon session to a different admitted working directory.",
+    check_folder_trust: "Check whether the daemon trusts an admitted directory before using it.",
+    checkout_git_branch:
+      "Switch a workspace to a Git branch; the chosen resolution may commit, stash, or pull changes.",
+    cleanup_worktree: "Remove a daemon-managed worktree after reviewing its deletion impact.",
+    clear_mcp_auth: "Revoke stored MCP authentication for the named server.",
+    close_session: "Close an existing daemon session and release its running resources.",
+    close_terminal: "Close a terminal attached to a daemon session.",
+    compact_session: "Condense daemon session history to reduce the active context.",
+    create_automation:
+      "Create a reusable automation with a prompt, schedule, and operating policy.",
+    create_cron: "Schedule a recurring or one-time prompt for a daemon session.",
+    create_terminal: "Open a terminal in an admitted working directory for a daemon session.",
+    delete_automation: "Delete a configured automation and stop using its schedule.",
+    delete_cron: "Remove the named scheduled session job.",
+    delete_custom_model: "Remove an operator-configured model entry.",
+    delete_worktree_setup_profile:
+      "Remove saved setup and cleanup instructions for a worktree profile.",
+    dispatch_automation_run:
+      "Dispatch the named automation on its configured executor; it may incur model or compute costs.",
+    execute_rewind: "Restore or delete workspace files selected by the session's rewind plan.",
+    fork_automation: "Copy an existing automation to a new independently editable definition.",
+    fork_session: "Branch a daemon session from the selected conversation point.",
+    generate_semantic_diff: "Ask a model to explain the meaning of a Git diff.",
+    get_automation_history: "Read recent execution records for the named automation.",
+    get_automation_visual: "Read the saved visual summary for an automation.",
+    get_checkout_metadata: "Read Git checkout details for admitted directories.",
+    get_context_breakdown: "Inspect how a daemon session is using its model context.",
+    get_default_settings: "Read the daemon's current defaults for new sessions.",
+    get_git_diff: "Read the workspace Git diff for an existing daemon session.",
+    get_git_diff_file_contents:
+      "Read both sides of a changed file for a daemon session's Git diff.",
+    get_mcp_config:
+      "List MCP configuration names, sources, and connection status without exposing settings.",
+    get_rewind_info: "Inspect which messages and files the session could rewind.",
+    get_semantic_diff_cache: "Read a stored model explanation of a Git diff.",
+    get_session_messages: "Read conversation history from an existing daemon session.",
+    get_session_turn_outcome: "Read the recorded outcome of a daemon session turn.",
+    get_user_preferences_state: "Read the daemon's current preference choices and state.",
+    get_workspace_file_content: "Read a file or its metadata from an admitted workspace.",
+    hold_session_crons: "Pause scheduled prompts for a daemon session without deleting them.",
+    initialize_session:
+      "Start a new daemon session in an admitted workspace with explicit model and authority settings.",
+    inspect_mission_readiness: "Check whether a workspace meets the prerequisites for a mission.",
+    inspect_worktree_deletion:
+      "Inspect a managed worktree for conditions that affect safe removal.",
+    install_plugin: "Install a plugin from a configured marketplace.",
+    interrupt_session: "Request interruption of an active daemon session turn.",
+    kill_worker_session: "Terminate a daemon worker session that should no longer run.",
+    list_automations: "Find configured automations and their scheduling state.",
+    list_available_plugins:
+      "Browse plugins offered by configured marketplaces before installing one.",
+    list_available_sessions: "Find daemon sessions available to open or inspect.",
+    list_commands: "List commands available in the daemon session.",
+    list_crons: "List scheduled prompt jobs and their current states.",
+    list_files: "List files in an admitted daemon session workspace.",
+    list_git_branches:
+      "List local and, when requested, remote Git branches in an admitted checkout.",
+    list_installed_plugins: "List installed plugins and their enablement state.",
+    list_managed_worktrees: "Find worktrees currently tracked by the daemon.",
+    list_marketplaces: "List the plugin marketplaces configured on the daemon.",
+    list_mcp_registry: "Browse the daemon's catalog of MCP server definitions.",
+    list_mcp_servers: "Inspect configured MCP servers and their connection status.",
+    list_mcp_tools: "Inspect tools advertised by connected MCP servers.",
+    list_models: "List models that the daemon can select for session work.",
+    list_opened_sessions: "Find open daemon sessions and their current working states.",
+    list_skills: "List skills available from the daemon's skill catalog.",
+    list_terminals: "Find terminals attached to a daemon session.",
+    list_worktree_setup_profiles:
+      "List saved setup profiles for worktrees in an admitted workspace.",
+    load_session: "Load a saved daemon session under its stored authority.",
+    pause_automation: "Pause future scheduled runs without deleting the automation.",
+    remove_marketplace: "Remove a configured marketplace from the daemon.",
+    remove_mcp_server: "Remove an MCP server configuration from a daemon session.",
+    rename_automation: "Change the display name of an existing automation.",
+    rename_session: "Change the title of a daemon session.",
+    resize_terminal: "Update the dimensions of an existing daemon terminal.",
+    resolve_pull_request_statuses:
+      "Refresh pull request status for named branches and their admitted workspaces.",
+    resolve_queued_user_message:
+      "Resolve a queued message using the receiving daemon session's existing authority.",
+    resolve_user_preferences: "Resolve a pending daemon preference selection.",
+    resume_automation: "Re-enable scheduled runs for a paused automation.",
+    resume_session_crons: "Re-enable the held prompt schedules for a daemon session.",
+    run_automation: "Start a configured automation run; model calls and compute may incur costs.",
+    save_semantic_diff_cache: "Store a semantic diff explanation for the named Git revision.",
+    save_worktree_setup_profile: "Save commands that run during future worktree setup or cleanup.",
+    search_files: "Search the admitted daemon session workspace for matching filenames.",
+    search_sessions: "Search daemon sessions by their stored metadata or conversation matches.",
+    set_plugin_enabled: "Enable or disable an installed plugin for future use.",
+    set_skill_disabled: "Change whether a named skill is available to daemon sessions.",
+    "sf.create_workstream":
+      "Create a shared Smart Factory workstream and associate its repositories.",
+    "sf.delete_workstream": "Delete the named shared Smart Factory workstream.",
+    "sf.get_workstream": "Read the metadata of one Smart Factory workstream.",
+    "sf.hydrate_workstream_content":
+      "Load shared workstream content into the local Smart Factory view.",
+    "sf.list_activities": "List activities recorded in the Smart Factory workstream.",
+    "sf.list_changes": "List tracked changes in a Smart Factory workstream.",
+    "sf.list_events": "Read recent events from a Smart Factory workstream.",
+    "sf.list_signals": "Read stored signals from a Smart Factory workstream.",
+    "sf.list_workstreams": "Find Smart Factory workstreams available to the daemon.",
+    "sf.mark_events_read": "Mark selected workstream events as read.",
+    "sf.mark_events_unread": "Mark selected workstream events as unread for later follow-up.",
+    "sf.publish_workstream_content":
+      "Publish selected content to the shared Smart Factory workstream.",
+    "sf.resolve_activity_review": "Record the review outcome for a workstream activity.",
+    "sf.update_workstream": "Change the metadata or repositories of a Smart Factory workstream.",
+    start_pull_request_layer_manifest_generation:
+      "Start generating a pull request layer manifest for an admitted repository.",
+    submit_bug_report: "Send a daemon bug report and its provided diagnostics to Factory.",
+    submit_mcp_auth_code:
+      "Complete pending MCP authentication with the returned authorization code.",
+    submit_mcp_auth_error: "Report a failed MCP authentication callback to the waiting flow.",
+    toggle_mcp_server: "Enable or disable a configured MCP server for the session.",
+    toggle_mcp_tool: "Enable or disable a tool supplied by an MCP server.",
+    trust_folder: "Record trust for an admitted folder after verifying its contents.",
+    unarchive_session: "Restore an archived daemon session to the active inventory.",
+    uninstall_plugin: "Remove an installed plugin from the daemon.",
+    update_automation: "Change an automation's execution configuration and workspace.",
+    update_automation_model:
+      "Choose the model and reasoning settings for subsequent automation runs.",
+    update_automation_privacy: "Change who can see an automation.",
+    update_automation_prompt: "Replace the prompt used for later runs of an automation.",
+    update_automation_schedule: "Change when a configured automation runs.",
+    update_cron: "Change the schedule or policy of an existing prompt job.",
+    update_marketplace: "Refresh a configured marketplace's plugin inventory.",
+    update_mcp_config: "Replace the saved configuration of a named MCP server.",
+    update_plugin: "Update an installed plugin from its configured marketplace.",
+    update_session_defaults: "Persist daemon defaults for subsequent sessions.",
+    update_session_settings: "Apply new settings to an existing daemon session.",
+    upsert_custom_model: "Add or replace the configured settings for a custom model.",
+    validate_working_directory: "Check whether a directory is eligible for daemon work.",
+    warmup_cache: "Populate daemon caches before later work needs them.",
+    write_terminal_data: "Send input to an existing daemon terminal; the shell may execute it.",
+    write_workspace_file_content:
+      "Write a file in an admitted workspace, optionally checking its prior fingerprint.",
+    append_messages: "Append stored conversation messages without starting a Droid turn.",
+    get_context_stats: "Read the current model context usage for the Droid session.",
+    refresh_connector_tool_catalog: "Refresh the Droid session's available connector tools.",
+  }),
+)
+
+const descriptionOf = (method: string): string => {
+  const intent = INTENTS.get(method.slice(method.indexOf(".") + 1))
+
+  if (intent === undefined) throw new Error("missing reviewed daemon description for " + method)
+
+  return intent
+}
 
 const LEVEL_RANKS: Readonly<Record<AutonomyLevel, number>> = {
   off: 0,

@@ -43,15 +43,9 @@ import * as Stream from "effect/Stream"
 
 import type { Caller, Conversation } from "../caller/index.ts"
 import { sameCaller } from "../caller/index.ts"
-import { decodeEmptyArguments } from "../capabilities/index.ts"
 import { CURRENT_GUIDE_EDITION, Guidance } from "../guidance/index.ts"
 import type { GuideText } from "../guidance/index.ts"
-import {
-  Presented,
-  Presentation,
-  compactDispatchRequired,
-  dispatchArgumentDecoder,
-} from "../presentation/index.ts"
+import { Presented, Presentation, dispatchArgumentDecoder } from "../presentation/index.ts"
 import type { View } from "../presentation/index.ts"
 import { Sessions } from "../sessions/index.ts"
 import { SessionChange } from "../sessions/index.ts"
@@ -207,6 +201,7 @@ type EventsBodyWire = {
 }
 
 type CallRequestWire = {
+  readonly source?: "direct" | "tool_call"
   name: string
   arguments: Schema.Json
   select?: string
@@ -279,15 +274,8 @@ export const mcpLayer = (
            * `acknowledge` records the receipt in this exact conversation.
            */
           const acknowledgeRoot = (doc: GuideText): Effect.Effect<void> =>
-            Effect.gen(function* () {
-              const proof = yield* Effect.result(guidance.confirmRootDelivery(doc))
+            Effect.ignore(guidance.recordDelivery(scope, doc))
 
-              if (Result.isFailure(proof)) return
-
-              yield* Effect.result(guidance.acknowledge(scope, proof.success))
-            })
-
-          /** Fetches the root document and acknowledges it once delivered. */
           const deliverRootDocument = (): Effect.Effect<GuideText | undefined> =>
             Effect.gen(function* () {
               const doc = yield* Effect.result(guidance.document(CURRENT_GUIDE_EDITION, "SKILL.md"))
@@ -548,7 +536,11 @@ export const mcpLayer = (
             unknownOperationChannel: "protocol" | "tool",
           ): Effect.Effect<McpReply> =>
             Effect.gen(function* () {
-              const request: CallRequestWire = { name, arguments: args }
+              const request: CallRequestWire = {
+                name,
+                arguments: args,
+                source: unknownOperationChannel === "protocol" ? "direct" : "tool_call",
+              }
 
               if (select !== undefined) request.select = select
 
@@ -828,38 +820,6 @@ export const mcpLayer = (
               }
 
               return dispatchMetaTool(id, name, args)
-            }
-
-            if (compactDispatchRequired(view, name)) {
-              return Effect.succeed(
-                failureReply(
-                  id,
-                  "unknown_operation",
-                  "invoke " + name.slice(0, 120) + " using tool_call",
-                ),
-              )
-            }
-
-            if (name === "skill_read" && view.advertisedNames.includes(name)) {
-              return Effect.gen(function* () {
-                const valid = yield* Effect.result(decodeEmptyArguments(args))
-
-                if (Result.isFailure(valid)) {
-                  return renderToolFailure(id, "invalid_arguments", valid.failure.message)
-                }
-
-                const doc = yield* deliverRootDocument()
-
-                if (doc === undefined) {
-                  return renderToolFailure(
-                    id,
-                    "internal_error",
-                    "the guide document is unavailable",
-                  )
-                }
-
-                return renderToolSuccess(id, { uri: SKILL_ROOT_URI, markdown: doc.content })
-              })
             }
 
             if (name === "session_stream" && view.advertisedNames.includes(name)) {

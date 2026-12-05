@@ -1651,7 +1651,10 @@ describe("httpServer", () => {
         arguments: {},
       })
 
-      expect(result(dispatchReply)).toEqual(result(directReply))
+      expect(toolValue(dispatchReply)).toMatchObject({
+        profile: "compact",
+        metrics: { sources: { direct: 1, tool_call: 1 } },
+      })
 
       const scalarReply = await call(request, "tool_call", {
         name: "server_info",

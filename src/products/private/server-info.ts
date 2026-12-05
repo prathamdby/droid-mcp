@@ -4,13 +4,14 @@ import type { AutonomyLevel } from "../../authority/index.ts"
 import { decodeEmptyArguments } from "../../capabilities/index.ts"
 import type { BoundOperation, Capabilities } from "../../capabilities/index.ts"
 import { ReleasePayload } from "../../disclosure/index.ts"
-import type { View } from "../../presentation/index.ts"
+import type { PresentationApi, View } from "../../presentation/index.ts"
 
 export const bindServerInfo = (
   capabilities: Capabilities["Service"],
   maxAutonomy: AutonomyLevel,
   readOnly: boolean,
   readView: () => View,
+  metrics: PresentationApi["metrics"],
 ): BoundOperation =>
   capabilities.bind({
     facts: {
@@ -44,6 +45,7 @@ export const bindServerInfo = (
           providerKinds,
           maxAutonomy,
           readOnly,
+          metrics: metrics(),
         }
       }),
     classify: (_input, value) => ({ payload: ReleasePayload.JsonValue({ value }) }),

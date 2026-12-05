@@ -93,6 +93,7 @@ const measure = async (profile: "compact" | "full") => {
 
     return {
       profile,
+      instructions: JSON.parse(initBody).result.instructions,
       tools: tools.length,
       toolsListBytes: listBytes,
       toolsListApproxTokens: Math.round(listBytes / 4),
